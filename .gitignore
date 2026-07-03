@@ -1,0 +1,34 @@
+# PocketCodex local data
+data/
+logs/
+dist/
+.pocketcodex-inbox/
+**/.pocketcodex-inbox/
+
+# .NET build output
+bin/
+obj/
+TestResults/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# IDE/editor
+.vs/
+.vscode/
+.idea/
+
+# NuGet/package artifacts
+*.nupkg
+*.snupkg
+packages/
+
+# Logs and temp files
+*.log
+*.tmp
+*.bak
+
+# OS files
+.DS_Store
+Thumbs.db
