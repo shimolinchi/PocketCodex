@@ -122,6 +122,30 @@ public sealed class InlineKeyboardButton
     public string CallbackData { get; set; } = "";
 }
 
+public sealed class ReplyKeyboardMarkup
+{
+    [JsonPropertyName("keyboard")]
+    public List<List<KeyboardButton>> Keyboard { get; set; } = [];
+
+    [JsonPropertyName("resize_keyboard")]
+    public bool ResizeKeyboard { get; set; } = true;
+
+    [JsonPropertyName("is_persistent")]
+    public bool IsPersistent { get; set; } = true;
+}
+
+public sealed class KeyboardButton
+{
+    [JsonPropertyName("text")]
+    public string Text { get; set; } = "";
+}
+
+public sealed class ReplyKeyboardRemove
+{
+    [JsonPropertyName("remove_keyboard")]
+    public bool RemoveKeyboard { get; set; } = true;
+}
+
 public sealed class TelegramFileResponse
 {
     [JsonPropertyName("ok")]
@@ -129,6 +153,15 @@ public sealed class TelegramFileResponse
 
     [JsonPropertyName("result")]
     public TelegramFileInfo? Result { get; set; }
+}
+
+public sealed class TelegramMessageResponse
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("result")]
+    public TelegramMessage? Result { get; set; }
 }
 
 public sealed class TelegramFileInfo

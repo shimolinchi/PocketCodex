@@ -19,6 +19,7 @@ public static class CodexLocalCatalog
 
         CatalogState state = LoadGlobalState(Path.Combine(codexHome, ".codex-global-state.json"));
         Dictionary<string, SessionTitle> titles = LoadSessionIndex(Path.Combine(codexHome, "session_index.jsonl"));
+        state.IndexedThreadIds.UnionWith(titles.Keys);
         Dictionary<string, LocalSession> sessions = LoadSessions(Path.Combine(codexHome, "sessions"));
 
         foreach ((string id, string clientId) in state.ClientIdsByThreadId)
@@ -38,8 +39,14 @@ public static class CodexLocalCatalog
             }
         }
 
+        var candidates = new List<LocalThread>();
         foreach (LocalSession session in sessions.Values)
         {
+            if (IsTemporarySession(session))
+            {
+                continue;
+            }
+
             string? overrideRoot = state.ThreadWorkspaceRoots.TryGetValue(session.Id, out string? threadRoot)
                 ? threadRoot
                 : null;
@@ -53,22 +60,44 @@ public static class CodexLocalCatalog
                 continue;
             }
 
-            state.Threads.Add(new LocalThread(
+            candidates.Add(new LocalThread(
                 session.Id,
-                projectPath,
+                NormalizePath(projectPath),
                 ResolveTitle(session, titles),
-                ResolveUpdatedAt(session, titles)));
+                ResolveUpdatedAt(session, titles),
+                IsCurrentThread(session.Id, state)));
         }
 
-        List<string> projectPaths = state.ProjectOrder.Count > 0
-            ? state.ProjectOrder.ToList()
-            : state.SavedWorkspaceRoots.ToList();
+        List<string> projectPaths = DistinctPaths(state.ProjectOrder.Count > 0
+            ? state.ProjectOrder
+            : state.SavedWorkspaceRoots);
+
+        state.Threads.AddRange(candidates.Where(thread => thread.IsCurrent));
+
+        foreach (string projectPath in projectPaths)
+        {
+            bool alreadyHasCurrentThread = state.Threads.Any(thread => SamePath(thread.ProjectPath, projectPath));
+            if (alreadyHasCurrentThread)
+            {
+                continue;
+            }
+
+            LocalThread? latestProjectThread = candidates
+                .Where(thread => SamePath(thread.ProjectPath, projectPath))
+                .OrderByDescending(thread => thread.UpdatedAt)
+                .FirstOrDefault();
+
+            if (latestProjectThread is not null)
+            {
+                state.Threads.Add(latestProjectThread);
+            }
+        }
 
         foreach (string path in state.Threads.Select(thread => thread.ProjectPath))
         {
             if (!projectPaths.Any(existing => SamePath(existing, path)))
             {
-                projectPaths.Add(path);
+                projectPaths.Add(NormalizePath(path));
             }
         }
 
@@ -96,7 +125,7 @@ public static class CodexLocalCatalog
                     .ToList()));
         }
 
-        return new SelectionCatalog(DateTimeOffset.UtcNow, projects);
+        return new SelectionCatalog(DateTimeOffset.UtcNow, DisambiguateProjectNames(projects));
     }
 
     private static CatalogState LoadGlobalState(string path)
@@ -250,6 +279,8 @@ public static class CodexLocalCatalog
     {
         string? id = null;
         string? cwd = null;
+        string? source = null;
+        string? originator = null;
         string? firstUserText = null;
         DateTimeOffset updatedAt = File.GetLastWriteTimeUtc(path);
         int linesRead = 0;
@@ -274,6 +305,8 @@ public static class CodexLocalCatalog
                     {
                         id = GetString(payload, "session_id") ?? GetString(payload, "id") ?? id;
                         cwd = GetString(payload, "cwd") ?? cwd;
+                        source = GetString(payload, "source") ?? source;
+                        originator = GetString(payload, "originator") ?? originator;
                         updatedAt = TryGetDate(payload, "timestamp") ?? updatedAt;
                     }
 
@@ -311,7 +344,20 @@ public static class CodexLocalCatalog
 
         return string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(cwd)
             ? null
-            : new LocalSession(id, cwd, firstUserText, updatedAt);
+            : new LocalSession(id, cwd, firstUserText, updatedAt, source, originator);
+    }
+
+    private static bool IsTemporarySession(LocalSession session)
+    {
+        return string.Equals(session.Source, "exec", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(session.Originator, "codex_exec", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsCurrentThread(string id, CatalogState state)
+    {
+        return state.IndexedThreadIds.Contains(id)
+            || state.ThreadWorkspaceRoots.ContainsKey(id)
+            || state.ClientIdsByThreadId.ContainsKey(id);
     }
 
     private static string ResolveTitle(LocalSession session, Dictionary<string, SessionTitle> titles)
@@ -514,6 +560,26 @@ public static class CodexLocalCatalog
         return string.IsNullOrWhiteSpace(name) ? path : name;
     }
 
+    private static List<ProjectSelection> DisambiguateProjectNames(List<ProjectSelection> projects)
+    {
+        HashSet<string> duplicateNames = projects
+            .GroupBy(project => project.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (duplicateNames.Count == 0)
+        {
+            return projects;
+        }
+
+        return projects
+            .Select(project => duplicateNames.Contains(project.Name)
+                ? project with { Name = $"{project.Name} ({project.Id})" }
+                : project)
+            .ToList();
+    }
+
     private static bool SamePath(string left, string right)
     {
         return NormalizePath(left).Equals(NormalizePath(right), StringComparison.OrdinalIgnoreCase);
@@ -521,7 +587,35 @@ public static class CodexLocalCatalog
 
     private static string NormalizePath(string path)
     {
-        return path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string trimmed = path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        try
+        {
+            return Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return trimmed;
+        }
+    }
+
+    private static List<string> DistinctPaths(IEnumerable<string> paths)
+    {
+        var result = new List<string>();
+        foreach (string path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+
+            string normalized = NormalizePath(path);
+            if (!result.Any(existing => SamePath(existing, normalized)))
+            {
+                result.Add(normalized);
+            }
+        }
+
+        return result;
     }
 
     private static string Shorten(string text)
@@ -536,6 +630,7 @@ public static class CodexLocalCatalog
     {
         public List<string> ProjectOrder { get; } = [];
         public List<string> SavedWorkspaceRoots { get; } = [];
+        public HashSet<string> IndexedThreadIds { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> ProjectlessThreadIds { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> ProjectlessWorkspaceHints { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> ThreadWorkspaceRoots { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -544,7 +639,20 @@ public static class CodexLocalCatalog
         public List<LocalThread> Threads { get; } = [];
     }
 
-    private sealed record LocalSession(string Id, string Cwd, string? FirstUserText, DateTimeOffset UpdatedAt);
-    private sealed record LocalThread(string Id, string ProjectPath, string Title, DateTimeOffset UpdatedAt);
+    private sealed record LocalSession(
+        string Id,
+        string Cwd,
+        string? FirstUserText,
+        DateTimeOffset UpdatedAt,
+        string? Source,
+        string? Originator);
+
+    private sealed record LocalThread(
+        string Id,
+        string ProjectPath,
+        string Title,
+        DateTimeOffset UpdatedAt,
+        bool IsCurrent);
+
     private sealed record SessionTitle(string Title, DateTimeOffset UpdatedAt);
 }

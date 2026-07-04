@@ -66,14 +66,15 @@ Only the configured Telegram user ID can control the host.
 
 ## Telegram Commands
 
-- `/help` shows the command list.
+- `/help` shows the command list and common command buttons.
 - `/status` shows the current binding and Codex connection state.
-- `/projects` refreshes project and conversation numbers.
+- `/projects` shows project buttons, then conversation buttons for quick switching.
 - `/threads <project-number>` lists conversations under a project.
 - `/use <project-number> <thread-number>` switches the active Codex conversation.
 - `/new <project-number> [title]` creates a new conversation when the adapter supports it.
 - `/send <path>` sends a workspace file to Telegram.
-- `/approvaltest` explains how to test Codex command approval forwarding.
+- `/cc` shows cc-switch Codex providers as buttons and marks the current provider.
+- `/hide_menu` hides the common command buttons.
 
 After selecting a conversation with `/use`, normal Telegram messages are sent to that Codex Desktop thread.
 

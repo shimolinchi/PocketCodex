@@ -10,6 +10,8 @@ public sealed class AppConfig
 
     public FileConfig Files { get; set; } = new();
 
+    public AppearanceConfig Appearance { get; set; } = new();
+
     public static AppConfig CreateDefault()
     {
         return new AppConfig
@@ -69,4 +71,9 @@ public sealed class FileConfig
     public string WorkspaceRoot { get; set; } = AppContext.BaseDirectory;
 
     public long MaxSendBytes { get; set; } = 49L * 1024 * 1024;
+}
+
+public sealed class AppearanceConfig
+{
+    public string Theme { get; set; } = "Clash Dark";
 }

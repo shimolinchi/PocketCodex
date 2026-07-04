@@ -119,12 +119,14 @@ public sealed class CodexAdapter : IDisposable
         string projectId,
         string threadId,
         string text,
+        Func<IReadOnlyList<ApprovalRequest>, CancellationToken, Task>? onApprovals,
+        Func<CodexProgressUpdate, CancellationToken, Task>? onProgress,
         CancellationToken cancellationToken)
     {
         if (_useIpc)
         {
             await using CodexIpcClient ipc = await CodexIpcClient.ConnectAsync(cancellationToken);
-            return await ipc.StartTurnAsync(threadId, text, cancellationToken);
+            return await ipc.StartTurnAsync(threadId, text, onApprovals, onProgress, cancellationToken);
         }
 
         string path = _config.Codex.SendMessagePath
@@ -144,16 +146,59 @@ public sealed class CodexAdapter : IDisposable
             ExtractApprovals(document.RootElement));
     }
 
+    public Task<CodexMessageResult> SendMessageAsync(
+        string projectId,
+        string threadId,
+        string text,
+        Func<IReadOnlyList<ApprovalRequest>, CancellationToken, Task>? onApprovals,
+        CancellationToken cancellationToken)
+    {
+        return SendMessageAsync(projectId, threadId, text, onApprovals, onProgress: null, cancellationToken);
+    }
+
+    public Task<CodexMessageResult> SendMessageAsync(
+        string projectId,
+        string threadId,
+        string text,
+        CancellationToken cancellationToken)
+    {
+        return SendMessageAsync(projectId, threadId, text, onApprovals: null, onProgress: null, cancellationToken);
+    }
+
     public async Task RespondApprovalAsync(string approvalId, string decision, CancellationToken cancellationToken)
     {
         if (_useIpc)
         {
             await Task.CompletedTask;
-            throw new CodexControlUnavailableException("IPC 模式的审批转发还没接好。");
+            throw new CodexControlUnavailableException("IPC 模式需要完整审批对象才能转发审批。请刷新审批按钮后重试。");
         }
 
         string path = _config.Codex.ApprovalPath.Replace("{approvalId}", Uri.EscapeDataString(approvalId), StringComparison.Ordinal);
         await PostJsonAsync(BuildUrl(path), new { decision }, cancellationToken);
+    }
+
+    public async Task RespondApprovalAsync(ApprovalRequest approval, string decision, CancellationToken cancellationToken)
+    {
+        if (_useIpc)
+        {
+            await using CodexIpcClient ipc = await CodexIpcClient.ConnectAsync(cancellationToken);
+            await ipc.RespondApprovalAsync(approval, decision, cancellationToken);
+            return;
+        }
+
+        await RespondApprovalAsync(approval.Id, decision, cancellationToken);
+    }
+
+    public async Task SendUserMessageAsync(string threadId, string text, string? projectId, CancellationToken cancellationToken)
+    {
+        if (_useIpc)
+        {
+            await using CodexIpcClient ipc = await CodexIpcClient.ConnectAsync(cancellationToken);
+            await ipc.SendUserMessageAsync(threadId, text, projectId, cancellationToken);
+            return;
+        }
+
+        throw new CodexControlUnavailableException("当前控制通道不支持向运行中的 Codex 对话追加指令。");
     }
 
     public async Task<string> CheckStatusAsync(CancellationToken cancellationToken)
@@ -262,22 +307,62 @@ public sealed class CodexAdapter : IDisposable
         foreach (IpcThreadInfo thread in ipcThreads)
         {
             ProjectSelection? project = projects.FirstOrDefault(candidate =>
+                candidate.Threads.Any(existing => existing.Id.Equals(thread.Id, StringComparison.OrdinalIgnoreCase)));
+            ThreadSelection? existingThread = project?.Threads.FirstOrDefault(existing =>
+                existing.Id.Equals(thread.Id, StringComparison.OrdinalIgnoreCase));
+            if (project is not null && existingThread is not null)
+            {
+                int index = project.Threads.IndexOf(existingThread);
+                project.Threads[index] = existingThread with
+                {
+                    Title = thread.Title,
+                    IsActive = true
+                };
+                continue;
+            }
+
+            project ??= !string.IsNullOrWhiteSpace(thread.ProjectPath)
+                ? projects.FirstOrDefault(candidate => SamePath(candidate.Id, thread.ProjectPath))
+                : null;
+
+            project ??= projects.FirstOrDefault(candidate =>
                 candidate.Name.Equals(thread.ProjectName, StringComparison.OrdinalIgnoreCase)
                 || candidate.Id.Equals(thread.ProjectName, StringComparison.OrdinalIgnoreCase));
 
             if (project is null)
             {
-                project = new ProjectSelection(projects.Count + 1, thread.ProjectName, thread.ProjectName, []);
+                string projectId = string.IsNullOrWhiteSpace(thread.ProjectPath)
+                    ? thread.ProjectName
+                    : NormalizePath(thread.ProjectPath);
+                project = new ProjectSelection(projects.Count + 1, projectId, thread.ProjectName, []);
                 projects.Add(project);
             }
 
             if (!project.Threads.Any(candidate => candidate.Id.Equals(thread.Id, StringComparison.OrdinalIgnoreCase)))
             {
-                project.Threads.Add(new ThreadSelection(project.Threads.Count + 1, thread.Id, thread.Title));
+                project.Threads.Add(new ThreadSelection(project.Threads.Count + 1, thread.Id, thread.Title, IsActive: true));
             }
         }
 
         return new SelectionCatalog(DateTimeOffset.UtcNow, projects);
+    }
+
+    private static bool SamePath(string left, string right)
+    {
+        return NormalizePath(left).Equals(NormalizePath(right), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizePath(string path)
+    {
+        string trimmed = path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        try
+        {
+            return Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return trimmed;
+        }
     }
 
     private static string FormatNamedItems(JsonElement root, string collectionName)
@@ -428,7 +513,16 @@ public sealed class CodexAdapter : IDisposable
 
 public sealed record CodexMessageResult(string Text, IReadOnlyList<string> Files, IReadOnlyList<ApprovalRequest> Approvals);
 
-public sealed record ApprovalRequest(string Id, string Command, string WorkingDirectory, string Reason);
+public sealed record CodexProgressUpdate(string Key, string Text);
+
+public sealed record ApprovalRequest(
+    string Id,
+    string Command,
+    string WorkingDirectory,
+    string Reason,
+    string Kind = "command",
+    string? ConversationId = null,
+    string? DecisionMethod = null);
 
 public sealed class CodexControlUnavailableException : InvalidOperationException
 {

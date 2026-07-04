@@ -30,6 +30,20 @@ public sealed class StateStore
         }
     }
 
+    public IReadOnlyList<ChatBindingSnapshot> GetBindingsSnapshot()
+    {
+        lock (_sync)
+        {
+            return _state.Bindings
+                .Select(item => long.TryParse(item.Key, out long chatId)
+                    ? new ChatBindingSnapshot(chatId, item.Value)
+                    : null)
+                .Where(item => item is not null)
+                .Select(item => item!)
+                .ToList();
+        }
+    }
+
     public void SetBinding(long chatId, string projectId, string threadId)
     {
         lock (_sync)
@@ -70,6 +84,41 @@ public sealed class StateStore
         }
     }
 
+    public PersistedProgressState? GetProgress(long chatId, string threadId)
+    {
+        lock (_sync)
+        {
+            return _state.ActiveProgresses.TryGetValue(BuildProgressKey(chatId, threadId), out PersistedProgressState? progress)
+                ? progress
+                : null;
+        }
+    }
+
+    public void SaveProgress(long chatId, string threadId, PersistedProgressState progress)
+    {
+        lock (_sync)
+        {
+            _state.ActiveProgresses[BuildProgressKey(chatId, threadId)] = progress;
+            Save();
+        }
+    }
+
+    public void ClearProgress(long chatId, string threadId)
+    {
+        lock (_sync)
+        {
+            if (_state.ActiveProgresses.Remove(BuildProgressKey(chatId, threadId)))
+            {
+                Save();
+            }
+        }
+    }
+
+    private static string BuildProgressKey(long chatId, string threadId)
+    {
+        return $"{chatId}:{threadId}";
+    }
+
     private AppState Load()
     {
         if (!File.Exists(_path))
@@ -103,14 +152,26 @@ public sealed class AppState
     public Dictionary<string, SelectionCatalog> SelectionCatalogs { get; set; } = [];
 
     public List<TranscriptEntry> Transcripts { get; set; } = [];
+
+    public Dictionary<string, PersistedProgressState> ActiveProgresses { get; set; } = [];
 }
 
 public sealed record ChatBinding(string ProjectId, string ThreadId, DateTimeOffset UpdatedAt);
+
+public sealed record ChatBindingSnapshot(long ChatId, ChatBinding Binding);
 
 public sealed record SelectionCatalog(DateTimeOffset UpdatedAt, List<ProjectSelection> Projects);
 
 public sealed record ProjectSelection(int Number, string Id, string Name, List<ThreadSelection> Threads);
 
-public sealed record ThreadSelection(int Number, string Id, string Title);
+public sealed record ThreadSelection(int Number, string Id, string Title, bool IsActive = false);
 
 public sealed record TranscriptEntry(long ChatId, string Role, string Text, DateTimeOffset Timestamp);
+
+public sealed record PersistedProgressState(
+    List<string> Texts,
+    List<long> MessageIds,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset UpdatedAt,
+    string? DiffRepositoryRoot = null,
+    List<GitFileDiffStats>? DiffFiles = null);

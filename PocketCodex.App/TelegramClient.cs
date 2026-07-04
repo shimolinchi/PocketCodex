@@ -55,13 +55,105 @@ public sealed class TelegramClient : IDisposable
 
     public Task SendMessageAsync(long chatId, string text, CancellationToken cancellationToken)
     {
-        return SendMessageAsync(chatId, text, replyMarkup: null, cancellationToken);
+        return SendMessageAsync(chatId, text, replyMarkup: (InlineKeyboardMarkup?)null, cancellationToken);
+    }
+
+    public Task<TelegramMessage?> SendMessageAndGetAsync(long chatId, string text, CancellationToken cancellationToken)
+    {
+        return SendMessageAndGetAsync(chatId, text, replyMarkup: null, replyToMessageId: null, cancellationToken);
+    }
+
+    public Task<TelegramMessage?> SendReplyAndGetAsync(
+        long chatId,
+        long replyToMessageId,
+        string text,
+        CancellationToken cancellationToken)
+    {
+        return SendMessageAndGetAsync(chatId, text, replyMarkup: null, replyToMessageId, cancellationToken);
     }
 
     public async Task SendMessageAsync(
         long chatId,
         string text,
         InlineKeyboardMarkup? replyMarkup,
+        CancellationToken cancellationToken)
+    {
+        await SendMessageAndGetAsync(chatId, text, replyMarkup, replyToMessageId: null, cancellationToken);
+    }
+
+    public async Task SendMessageAsync(
+        long chatId,
+        string text,
+        ReplyKeyboardMarkup replyMarkup,
+        CancellationToken cancellationToken)
+    {
+        await SendMessageAndGetAsync(chatId, text, replyMarkup, replyToMessageId: null, parseMode: null, cancellationToken);
+    }
+
+    public async Task SendMessageAsync(
+        long chatId,
+        string text,
+        ReplyKeyboardRemove replyMarkup,
+        CancellationToken cancellationToken)
+    {
+        await SendMessageAndGetAsync(chatId, text, replyMarkup, replyToMessageId: null, parseMode: null, cancellationToken);
+    }
+
+    public async Task<TelegramMessage?> SendMessageAndGetAsync(
+        long chatId,
+        string text,
+        InlineKeyboardMarkup? replyMarkup,
+        long? replyToMessageId,
+        CancellationToken cancellationToken)
+    {
+        return await SendMessageAndGetAsync(chatId, text, replyMarkup, replyToMessageId, parseMode: null, cancellationToken);
+    }
+
+    public async Task<TelegramMessage?> SendHtmlMessageAndGetAsync(
+        long chatId,
+        string html,
+        CancellationToken cancellationToken)
+    {
+        return await SendMessageAndGetAsync(chatId, html, replyMarkup: null, replyToMessageId: null, parseMode: "HTML", cancellationToken);
+    }
+
+    public async Task<TelegramMessage?> SendHtmlMessageAndGetAsync(
+        long chatId,
+        string html,
+        InlineKeyboardMarkup? replyMarkup,
+        CancellationToken cancellationToken)
+    {
+        return await SendMessageAndGetAsync(chatId, html, replyMarkup, replyToMessageId: null, parseMode: "HTML", cancellationToken);
+    }
+
+    private async Task<TelegramMessage?> SendMessageAndGetAsync(
+        long chatId,
+        string text,
+        object? replyMarkup,
+        long? replyToMessageId,
+        string? parseMode,
+        CancellationToken cancellationToken)
+    {
+        return await SendMessageAndGetAsyncCore(chatId, text, replyMarkup, replyToMessageId, parseMode, cancellationToken);
+    }
+
+    private async Task<TelegramMessage?> SendMessageAndGetAsync(
+        long chatId,
+        string text,
+        InlineKeyboardMarkup? replyMarkup,
+        long? replyToMessageId,
+        string? parseMode,
+        CancellationToken cancellationToken)
+    {
+        return await SendMessageAndGetAsyncCore(chatId, text, replyMarkup, replyToMessageId, parseMode, cancellationToken);
+    }
+
+    private async Task<TelegramMessage?> SendMessageAndGetAsyncCore(
+        long chatId,
+        string text,
+        object? replyMarkup,
+        long? replyToMessageId,
+        string? parseMode,
         CancellationToken cancellationToken)
     {
         var body = new Dictionary<string, object?>
@@ -75,7 +167,19 @@ public sealed class TelegramClient : IDisposable
             body["reply_markup"] = replyMarkup;
         }
 
-        await PostJsonAsync<object>(ApiUrl("sendMessage"), body, cancellationToken);
+        if (replyToMessageId is not null)
+        {
+            body["reply_to_message_id"] = replyToMessageId.Value;
+            body["allow_sending_without_reply"] = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(parseMode))
+        {
+            body["parse_mode"] = parseMode;
+        }
+
+        TelegramMessageResponse? response = await PostJsonAsync<TelegramMessageResponse>(ApiUrl("sendMessage"), body, cancellationToken);
+        return response?.Result;
     }
 
     public async Task AnswerCallbackQueryAsync(string callbackQueryId, string text, CancellationToken cancellationToken)
@@ -93,6 +197,72 @@ public sealed class TelegramClient : IDisposable
         {
             chat_id = chatId,
             action
+        }, cancellationToken);
+    }
+
+    public async Task EditMessageTextAsync(
+        long chatId,
+        long messageId,
+        string text,
+        CancellationToken cancellationToken)
+    {
+        await EditMessageTextAsync(chatId, messageId, text, replyMarkup: null, cancellationToken);
+    }
+
+    public async Task EditMessageTextAsync(
+        long chatId,
+        long messageId,
+        string text,
+        InlineKeyboardMarkup? replyMarkup,
+        CancellationToken cancellationToken)
+    {
+        await EditMessageTextCoreAsync(chatId, messageId, text, replyMarkup, parseMode: null, cancellationToken);
+    }
+
+    public async Task EditHtmlMessageTextAsync(
+        long chatId,
+        long messageId,
+        string html,
+        InlineKeyboardMarkup? replyMarkup,
+        CancellationToken cancellationToken)
+    {
+        await EditMessageTextCoreAsync(chatId, messageId, html, replyMarkup, parseMode: "HTML", cancellationToken);
+    }
+
+    private async Task EditMessageTextCoreAsync(
+        long chatId,
+        long messageId,
+        string text,
+        InlineKeyboardMarkup? replyMarkup,
+        string? parseMode,
+        CancellationToken cancellationToken)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["chat_id"] = chatId,
+            ["message_id"] = messageId,
+            ["text"] = text.Length > 3900 ? $"{text[..3900]}\n..." : text
+        };
+
+        if (replyMarkup is not null)
+        {
+            body["reply_markup"] = replyMarkup;
+        }
+
+        if (!string.IsNullOrWhiteSpace(parseMode))
+        {
+            body["parse_mode"] = parseMode;
+        }
+
+        await PostJsonAsync<object>(ApiUrl("editMessageText"), body, cancellationToken);
+    }
+
+    public async Task DeleteMessageAsync(long chatId, long messageId, CancellationToken cancellationToken)
+    {
+        await PostJsonAsync<object>(ApiUrl("deleteMessage"), new
+        {
+            chat_id = chatId,
+            message_id = messageId
         }, cancellationToken);
     }
 
