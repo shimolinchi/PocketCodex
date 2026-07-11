@@ -32,6 +32,7 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("TelegramAgentService /btw preserves the main Codex session", TestTelegramBtwCommandAsync),
     ("TelegramAgentService automatically accepts desktop handoff", TestDesktopHandoffAsync),
     ("TelegramAgentService synchronizes Claude permission mode into active handoff", TestClaudeHandoffPermissionModeAsync),
+    ("TelegramAgentService mirrors Claude terminal approval menus", TestClaudeTerminalApprovalMenuAsync),
     ("TelegramAgentService applies button-driven profile settings", TestTelegramManagementMenusAsync),
     ("TelegramAgentService /new starts a fresh CLI session", TestTelegramNewCommandStartsFreshSessionAsync),
     ("TelegramAgentService /reset clears only the current profile chat", TestTelegramResetClearsOnlyCurrentProfileChatAsync),
@@ -1066,7 +1067,9 @@ static async Task TestClaudeHandoffPermissionModeAsync()
         "session", AgentKind.ClaudeCli, "shared-claude", Path.Combine(dir, "missing.jsonl"),
         0, null, DateTimeOffset.UtcNow));
     var tmux = new FakeTmuxController("shared-claude");
-    using var service = new TelegramAgentService(configStore, stateStore, new AppLog(), tmuxController: tmux);
+    using var service = new TelegramAgentService(
+        configStore, stateStore, new AppLog(), tmuxController: tmux,
+        handoffDirectory: Path.Combine(dir, "handoff"));
     service.Start();
     try
     {
@@ -1075,6 +1078,58 @@ static async Task TestClaudeHandoffPermissionModeAsync()
                 && tmux.PermissionModeCycles.Contains(3),
             TimeSpan.FromSeconds(10),
             "Claude live permission mode synchronization");
+    }
+    finally
+    {
+        await service.StopAsync();
+    }
+}
+
+static async Task TestClaudeTerminalApprovalMenuAsync()
+{
+    string dir = CreateTempDir();
+    using var telegram = await FakeTelegramServer.StartAsync();
+    telegram.AutoClickInlineButtons = false;
+    string configPath = Path.Combine(dir, "config.json");
+    await File.WriteAllTextAsync(configPath, $$"""
+{
+  "telegram": { "apiBaseUrl": "{{telegram.ApiBaseUrl}}", "fileBaseUrl": "{{telegram.FileBaseUrl}}" },
+  "botProfiles": [{
+    "id": "claude", "displayName": "Claude Code", "enabled": true,
+    "agent": "ClaudeCli", "botToken": "claude-token", "allowedUserId": "42",
+    "workspace": "{{JsonEscape(dir)}}", "cliPath": "claude", "pollTimeoutSeconds": 5
+  }]
+}
+""");
+    var configStore = new ConfigStore(configPath);
+    var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.SetActiveHandoff("claude", 720, new ActiveHandoffBinding(
+        "session", AgentKind.ClaudeCli, "approval-claude", Path.Combine(dir, "missing.jsonl"),
+        0, null, DateTimeOffset.UtcNow));
+    var tmux = new FakeTmuxController("approval-claude")
+    {
+        PaneText = """
+Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: git commit -m ' *
+   3. No
+"""
+    };
+    using var service = new TelegramAgentService(
+        configStore, stateStore, new AppLog(), tmuxController: tmux,
+        handoffDirectory: Path.Combine(dir, "handoff"));
+    service.Start();
+    try
+    {
+        await WaitForAsync(
+            () => telegram.HasSentMessage("claude-token", "Yes, and don’t ask again"),
+            TimeSpan.FromSeconds(10),
+            "Claude terminal approval buttons");
+        telegram.EnqueueCallbackUpdate("claude-token", 2950, 42, 720, "pa:1:1");
+        await WaitForAsync(
+            () => tmux.SelectedChoices.Contains(1),
+            TimeSpan.FromSeconds(10),
+            "Claude terminal approval selection");
     }
     finally
     {
@@ -2595,6 +2650,7 @@ internal sealed class FakeTmuxController(string sessionName) : ITmuxController
     public ConcurrentQueue<string> SentTexts { get; } = new();
     public ConcurrentQueue<int> SelectedChoices { get; } = new();
     public ConcurrentQueue<int> PermissionModeCycles { get; } = new();
+    public string PaneText { get; set; } = "";
 
     public bool IsAvailable => true;
 
@@ -2626,5 +2682,11 @@ internal sealed class FakeTmuxController(string sessionName) : ITmuxController
         if (candidate != sessionName) throw new InvalidOperationException("Unknown fake tmux session.");
         PermissionModeCycles.Enqueue(count);
         return Task.CompletedTask;
+    }
+
+    public Task<string> CapturePaneAsync(string candidate, CancellationToken cancellationToken)
+    {
+        if (candidate != sessionName) throw new InvalidOperationException("Unknown fake tmux session.");
+        return Task.FromResult(PaneText);
     }
 }

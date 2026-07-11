@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 
 namespace PocketAgents.Core;
 
@@ -23,6 +24,7 @@ public sealed class TelegramAgentService : IDisposable
     private readonly ConcurrentDictionary<string, PendingInteraction> _pendingInteractions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PendingMenu> _pendingMenus = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _pendingSidePrompts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, HandoffPromptState> _handoffPrompts = new(StringComparer.OrdinalIgnoreCase);
     private long _interactionSequence;
     private long _menuSequence;
     private CancellationTokenSource? _stop;
@@ -327,7 +329,13 @@ public sealed class TelegramAgentService : IDisposable
         {
             BotProfileConfig? profile = config.BotProfiles.FirstOrDefault(item =>
                 item.Enabled && item.EffectiveId.Equals(profileId, StringComparison.OrdinalIgnoreCase));
-            if (profile is null || !File.Exists(binding.TranscriptPath))
+            if (profile is null)
+            {
+                continue;
+            }
+
+            await SyncClaudeTerminalPromptAsync(profile, chatId, binding, config, cancellationToken);
+            if (!File.Exists(binding.TranscriptPath))
             {
                 continue;
             }
@@ -407,6 +415,80 @@ public sealed class TelegramAgentService : IDisposable
                     PendingMobilePrompt = pendingPrompt
                 });
         }
+    }
+
+    private async Task SyncClaudeTerminalPromptAsync(
+        BotProfileConfig profile,
+        long chatId,
+        ActiveHandoffBinding binding,
+        AppConfig config,
+        CancellationToken cancellationToken)
+    {
+        if (binding.Agent != AgentKind.ClaudeCli)
+        {
+            return;
+        }
+
+        string scopedKey = $"{profile.EffectiveId}:{chatId}";
+        string pane = await _tmuxController.CapturePaneAsync(binding.TmuxSession, cancellationToken);
+        (string Prompt, IReadOnlyList<AgentChoice> Choices)? parsed = ParseClaudeTerminalApproval(pane);
+        if (parsed is null)
+        {
+            if (_handoffPrompts.TryRemove(scopedKey, out HandoffPromptState? stale))
+            {
+                _pendingInteractions.TryRemove(stale.DecisionId, out _);
+            }
+            return;
+        }
+
+        string fingerprint = $"{parsed.Value.Prompt}\n{string.Join("\n", parsed.Value.Choices.Select(choice => choice.Label))}";
+        if (_handoffPrompts.TryGetValue(scopedKey, out HandoffPromptState? existing)
+            && existing.Fingerprint == fingerprint)
+        {
+            return;
+        }
+        if (existing is not null)
+        {
+            _pendingInteractions.TryRemove(existing.DecisionId, out _);
+        }
+
+        string decisionId = Interlocked.Increment(ref _interactionSequence).ToString("x");
+        _handoffPrompts[scopedKey] = new HandoffPromptState(fingerprint, decisionId);
+        _pendingInteractions[decisionId] = new PendingInteraction(
+            profile.EffectiveId, chatId, parsed.Value.Choices, null, binding.TmuxSession);
+        using var client = new TelegramClient(profile.BotToken, config.Proxy, config.Telegram);
+        var interaction = new AgentRunEvent(
+            "interaction", parsed.Value.Prompt, DateTimeOffset.UtcNow,
+            Choices: parsed.Value.Choices, RequiresResponse: true);
+        await client.SendMessageAsync(
+            chatId,
+            BuildInteractionText(profile, interaction),
+            BuildInteractionKeyboard(decisionId, parsed.Value.Choices),
+            cancellationToken);
+    }
+
+    private static (string Prompt, IReadOnlyList<AgentChoice> Choices)? ParseClaudeTerminalApproval(string pane)
+    {
+        int promptIndex = pane.LastIndexOf("Do you want to proceed?", StringComparison.OrdinalIgnoreCase);
+        if (promptIndex < 0)
+        {
+            return null;
+        }
+
+        string tail = pane[promptIndex..];
+        var choices = new List<AgentChoice>();
+        foreach (string line in tail.Split('\n'))
+        {
+            Match match = Regex.Match(line, @"^\s*[❯>]?\s*(\d+)\.\s+(.+?)\s*$");
+            if (match.Success)
+            {
+                choices.Add(new AgentChoice(match.Groups[2].Value, match.Groups[1].Value));
+            }
+        }
+
+        return choices.Count >= 2
+            ? ("Do you want to proceed?", choices)
+            : null;
     }
 
     private static bool PathEquals(string left, string right)
@@ -1667,6 +1749,8 @@ PocketAgents 常用命令：
 }
 
 internal sealed record TelegramIncomingFile(string FileId, string FileName, long? FileSize);
+
+internal sealed record HandoffPromptState(string Fingerprint, string DecisionId);
 
 internal sealed record PendingInteraction(
     string ProfileId,

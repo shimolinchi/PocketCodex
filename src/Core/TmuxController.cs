@@ -13,6 +13,8 @@ public interface ITmuxController
     Task SelectChoiceAsync(string sessionName, int choiceIndex, CancellationToken cancellationToken);
 
     Task CycleClaudePermissionModeAsync(string sessionName, int count, CancellationToken cancellationToken);
+
+    Task<string> CapturePaneAsync(string sessionName, CancellationToken cancellationToken);
 }
 
 public sealed class TmuxController : ITmuxController
@@ -97,12 +99,40 @@ public sealed class TmuxController : ITmuxController
         }
     }
 
+    public async Task<string> CapturePaneAsync(string sessionName, CancellationToken cancellationToken)
+    {
+        if (_tmuxPath is null)
+        {
+            throw new InvalidOperationException("PocketAgents tmux runtime is unavailable.");
+        }
+
+        var startInfo = CreateStartInfo(["-L", "pocketagents", "capture-pane", "-p", "-J", "-t", sessionName], false);
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Unable to start tmux.");
+        string output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
+        await process.WaitForExitAsync(cancellationToken);
+        return process.ExitCode == 0 ? output : "";
+    }
+
     private async Task<int> RunAsync(IReadOnlyList<string> arguments, string? input, CancellationToken cancellationToken)
+    {
+        ProcessStartInfo startInfo = CreateStartInfo(arguments, input is not null);
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Unable to start tmux.");
+        if (input is not null)
+        {
+            await process.StandardInput.WriteAsync(input.AsMemory(), cancellationToken);
+            process.StandardInput.Close();
+        }
+
+        await process.WaitForExitAsync(cancellationToken);
+        return process.ExitCode;
+    }
+
+    private ProcessStartInfo CreateStartInfo(IReadOnlyList<string> arguments, bool redirectInput)
     {
         var startInfo = new ProcessStartInfo
         {
             FileName = _tmuxPath!,
-            RedirectStandardInput = input is not null,
+            RedirectStandardInput = redirectInput,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -113,15 +143,7 @@ public sealed class TmuxController : ITmuxController
             startInfo.ArgumentList.Add(argument);
         }
 
-        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Unable to start tmux.");
-        if (input is not null)
-        {
-            await process.StandardInput.WriteAsync(input.AsMemory(), cancellationToken);
-            process.StandardInput.Close();
-        }
-
-        await process.WaitForExitAsync(cancellationToken);
-        return process.ExitCode;
+        return startInfo;
     }
 
     private static string? ResolveExecutable(string value)

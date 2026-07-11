@@ -40,6 +40,7 @@ Implemented and verified:
 - Telegram inline buttons handle CLI selective interactions, including approval prompts and Claude plan menus.
 - Telegram common commands remain in the bottom persistent Reply Keyboard and display the original slash commands (`/status`, `/workspace`, `/cc`, `/model`, `/permissions`, `/memory`). Clicking creates a genuine user `/command` message and routes it normally.
 - Active Claude tmux handoffs parse JSONL `AskUserQuestion` tool calls into Telegram buttons, including Claude's `Type something.` and `Chat about this` entries. Selecting a button drives the existing terminal menu with tmux arrow keys and Enter instead of pasting a numeric response.
+- Active Claude handoffs also inspect the tmux pane read-only for TUI-only `Do you want to proceed?` approval menus that are absent from JSONL, mirror their numbered choices to Telegram once, and drive the original terminal selection with arrow keys and Enter.
 - Changing `/permissions` for an active Claude handoff now updates both persisted profile configuration and the live Claude TUI by sending the required number of Shift+Tab mode-cycle keys to its tmux session.
 - Sessions and Telegram offsets are scoped by `profileId + chatId`.
 - `/help`, `/new`, `/reset`, and `/status` are profile-specific.
