@@ -1,0 +1,17 @@
+{
+  "name": "pocketagents-handoff",
+  "version": "0.1.0",
+  "description": "Transfer the current Codex CLI session to PocketAgents Telegram.",
+  "author": {
+    "name": "PocketAgents"
+  },
+  "interface": {
+    "displayName": "PocketAgents Handoff",
+    "shortDescription": "Continue the current session from Telegram",
+    "longDescription": "Transfers the current Codex thread, workspace, and project memory binding to the configured PocketAgents Telegram bot.",
+    "developerName": "PocketAgents",
+    "category": "Productivity",
+    "capabilities": [],
+    "defaultPrompt": "Transfer this Codex session to PocketAgents Telegram."
+  }
+}

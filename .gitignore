@@ -1,9 +1,9 @@
-# PocketCodex local data
+# PocketAgents local data
 data/
 logs/
 dist/
-.pocketcodex-inbox/
-**/.pocketcodex-inbox/
+.pocketagents-inbox/
+**/.pocketagents-inbox/
 
 # .NET build output
 bin/
@@ -28,6 +28,8 @@ packages/
 *.log
 *.tmp
 *.bak
+__pycache__/
+*.pyc
 
 # OS files
 .DS_Store

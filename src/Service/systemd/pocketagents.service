@@ -1,0 +1,16 @@
+[Unit]
+Description=PocketAgents Telegram CLI controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pocketagents
+WorkingDirectory=/opt/pocketagents
+Environment=POCKETAGENTS_HOME=/etc/pocketagents
+ExecStart=/opt/pocketagents/PocketAgents.Service --home /etc/pocketagents
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

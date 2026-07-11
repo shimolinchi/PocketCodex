@@ -79,7 +79,7 @@ $bgBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush `
 $g.FillRectangle($bgBrush, 0, 0, $width, $height)
 $bgBrush.Dispose()
 
-DrawText "PocketCodex 对话路线图" 80 56 1100 70 46 "#f7f9ff" ([System.Drawing.FontStyle]::Bold)
+DrawText "PocketAgents 对话路线图" 80 56 1100 70 46 "#f7f9ff" ([System.Drawing.FontStyle]::Bold)
 DrawText "Telegram 控制 Codex 桌面端：从想法、架构、GUI、IPC，到进展同步和问题修复" 82 122 1300 44 24 "#aeb8c7"
 
 FillRound 80 210 610 770 28 "#171b24" "#2b3344"
@@ -87,7 +87,7 @@ DrawText "核心架构" 116 244 300 45 30 "#f7f9ff" ([System.Drawing.FontStyle]:
 
 $nodes = @(
     @{x=145;y=335;t="Telegram 客户端";s="手机发消息、文件、按钮审批";c="#2aa8ff"},
-    @{x=145;y=505;t="PocketCodex Bot";s="轮询、权限、状态、文件转发";c="#22c55e"},
+    @{x=145;y=505;t="PocketAgents Bot";s="轮询、权限、状态、文件转发";c="#22c55e"},
     @{x=145;y=675;t="Codex IPC / Adapter";s="项目发现、线程绑定、turn 转发";c="#a78bfa"},
     @{x=145;y=845;t="Codex 桌面线程";s="实际思考、编辑、生成结果";c="#f59e0b"}
 )
@@ -108,7 +108,7 @@ DrawText "我们逐步打磨出的能力" 775 244 560 45 30 "#f7f9ff" ([System.D
 
 $cards = @(
     @{x=775;y=320;t="1. 项目与对话切换";s="/projects 从文字编号进化为项目按钮，再到对话按钮；当前目标是让绑定状态真正可靠。";c="#60a5fa"},
-    @{x=1230;y=320;t="2. 文件与图片收发";s="Telegram 上传保存到 .pocketcodex-inbox；Codex 生成图片、PPT、代码片段时按需发回。";c="#34d399"},
+    @{x=1230;y=320;t="2. 文件与图片收发";s="Telegram 上传保存到 .pocketagents-inbox；Codex 生成图片、PPT、代码片段时按需发回。";c="#34d399"},
     @{x=775;y=470;t="3. 实时进展同步";s="子任务进展一条条同步，最终总结后折叠；处理卡顿、重复、过早隐藏等边界情况。";c="#f472b6"},
     @{x=1230;y=470;t="4. 审批联动";s="命令审批与文件改动审批尝试通过 IPC 转发；若桌面端不广播，就需要诊断或替代方案。";c="#fbbf24"},
     @{x=775;y=620;t="5. cc-switch 切换";s="/cc 显示配置按钮，切换后重启 cc-switch 与 Codex，让代理配置真正生效。";c="#a78bfa"},
