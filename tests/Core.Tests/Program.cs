@@ -15,6 +15,8 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("ConfigStore preserves desktop font settings", TestAppearanceConfigRoundTripAsync),
     ("ConfigStore writes clean default Codex and Claude profiles", TestDefaultConfigSerializationAsync),
     ("StateStore scopes sessions and offsets by profile", TestStateScopingAsync),
+    ("StateStore clears bot-scoped state when a profile token changes", TestTelegramBotIdentityChangeAsync),
+    ("Workspace memory policy preserves files and installs once", TestWorkspaceMemoryPolicyAsync),
     ("FileSendPolicy blocks workspace escape", TestFilePolicyAsync),
     ("CcSwitchService applies Codex and Claude providers", TestCcSwitchServiceAsync),
     ("Codex model catalog parses app-server model list", TestCodexModelCatalogParserAsync),
@@ -33,6 +35,7 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("TelegramAgentService automatically accepts desktop handoff", TestDesktopHandoffAsync),
     ("TelegramAgentService synchronizes Claude permission mode into active handoff", TestClaudeHandoffPermissionModeAsync),
     ("TelegramAgentService mirrors Claude terminal approval menus", TestClaudeTerminalApprovalMenuAsync),
+    ("TelegramAgentService switches only matching desktop terminals", TestTerminalSwitchMenuAsync),
     ("TelegramAgentService applies button-driven profile settings", TestTelegramManagementMenusAsync),
     ("TelegramAgentService /new starts a fresh CLI session", TestTelegramNewCommandStartsFreshSessionAsync),
     ("TelegramAgentService /reset clears only the current profile chat", TestTelegramResetClearsOnlyCurrentProfileChatAsync),
@@ -54,6 +57,22 @@ foreach ((string name, Func<Task> run) in tests)
 {
     await run();
     Console.WriteLine($"PASS {name}");
+}
+
+static async Task TestWorkspaceMemoryPolicyAsync()
+{
+    string dir = CreateTempDir();
+    await File.WriteAllTextAsync(Path.Combine(dir, "AGENTS.md"), "existing codex rules\n");
+    await File.WriteAllTextAsync(Path.Combine(dir, "CLAUDE.md"), "existing claude rules\n");
+    WorkspaceMemoryPolicy.Ensure(dir);
+    WorkspaceMemoryPolicy.Ensure(dir);
+    string agents = await File.ReadAllTextAsync(Path.Combine(dir, "AGENTS.md"));
+    string claude = await File.ReadAllTextAsync(Path.Combine(dir, "CLAUDE.md"));
+    Assert(File.Exists(Path.Combine(dir, "MEMORY.md")), "memory policy should create canonical MEMORY.md");
+    Assert(agents.Contains("existing codex rules", StringComparison.Ordinal), "memory policy should preserve AGENTS.md");
+    Assert(claude.Contains("existing claude rules", StringComparison.Ordinal), "memory policy should preserve CLAUDE.md");
+    Assert(agents.Split(WorkspaceMemoryPolicy.StartMarker).Length == 2, "AGENTS memory policy should be idempotent");
+    Assert(claude.Split(WorkspaceMemoryPolicy.StartMarker).Length == 2, "CLAUDE memory policy should be idempotent");
 }
 
 static async Task TestConfigMigrationAsync()
@@ -164,6 +183,34 @@ static Task TestStateScopingAsync()
     Assert(store.GetLastChatId("codex") == 100, "existing session should provide handoff chat fallback");
     store.SetLastChatId("codex", 200);
     Assert(store.GetLastChatId("codex") == 200, "explicit recent chat should override session fallback");
+    return Task.CompletedTask;
+}
+
+static Task TestTelegramBotIdentityChangeAsync()
+{
+    string dir = CreateTempDir();
+    string statePath = Path.Combine(dir, "state.json");
+    var store = new StateStore(statePath);
+
+    Assert(store.EnsureTelegramBotIdentity("codex", "first-token"), "first bot identity should initialize state");
+    store.SetTelegramOffset("codex", 500);
+    store.SetLastChatId("codex", 42);
+    store.SetAgentSession("codex", 42, "old-session");
+    store.SetActiveHandoff("codex", 42, new ActiveHandoffBinding(
+        "old-session", AgentKind.CodexCli, "old-tmux", "old.jsonl", 100, null, DateTimeOffset.UtcNow));
+    store.AddTranscript("codex", 42, "telegram", "old message");
+
+    Assert(!store.EnsureTelegramBotIdentity("codex", "first-token"), "same token should preserve state");
+    Assert(store.GetTelegramOffset("codex") == 500, "same token offset preserved");
+    Assert(store.EnsureTelegramBotIdentity("codex", "second-token"), "changed token should reset state");
+    Assert(store.GetTelegramOffset("codex") == 0, "changed token offset cleared");
+    Assert(store.GetLastChatId("codex") is null, "changed token chat cleared");
+    Assert(store.GetAgentSession("codex", 42) is null, "changed token session cleared");
+    Assert(store.GetActiveHandoff("codex", 42) is null, "changed token handoff cleared");
+
+    string persisted = File.ReadAllText(statePath);
+    Assert(!persisted.Contains("first-token", StringComparison.Ordinal), "raw bot token must not be persisted");
+    Assert(!persisted.Contains("second-token", StringComparison.Ordinal), "replacement bot token must not be persisted");
     return Task.CompletedTask;
 }
 
@@ -653,7 +700,8 @@ static async Task TestTelegramHelpMenusAreProfileSpecificAsync()
 
     Assert(telegram.HasReplyKeyboardButton("codex-token", "/status"), "common command button should send the original slash command");
     Assert(telegram.HasReplyKeyboardButton("claude-token", "/memory"), "Claude common keyboard should include /memory");
-    Assert(telegram.HasReplyKeyboardLayout("codex-token", 2, 3), "common command keyboard should remain at the bottom in two compact rows");
+    Assert(telegram.HasReplyKeyboardLayout("codex-token", 3, 3, allowShortLastRow: true), "common command keyboard should include /terminal in compact rows");
+    Assert(telegram.HasReplyKeyboardButton("codex-token", "/terminal"), "common command keyboard should include /terminal");
     Assert(telegram.HasSentMessage("codex-token", "Profile: Codex CLI"), "descriptive status button should route to /status");
     Assert(telegram.HasSentMessage("codex-token", "Codex 官方常用命令"), "codex help should include Codex commands");
     Assert(telegram.HasSentMessage("claude-token", "Claude Code 官方常用命令"), "claude help should include Claude commands");
@@ -762,6 +810,7 @@ static async Task TestTelegramBtwCommandAsync()
     telegram.EnqueueTextUpdate("codex-token", 2261, 42, 703, "compare these approaches");
     string configPath = await WriteSingleProfileConfigAsync(dir, telegram, "codex-token", 42, 5);
     var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.EnsureTelegramBotIdentity("codex", "codex-token");
     stateStore.SetAgentSession("codex", 703, "main-thread-id");
     var sideConversation = new FakeCodexSideConversationService();
     using var service = new TelegramAgentService(
@@ -849,6 +898,7 @@ static async Task TestDesktopHandoffAsync()
             () => tmux.SentTexts.Contains("phone question"),
             TimeSpan.FromSeconds(10),
             "Telegram prompt injected into tmux");
+        Assert(telegram.HasChatAction("codex-token", 42, "typing"), "tmux handoff should show Telegram typing while the agent works");
         await File.AppendAllTextAsync(transcriptPath, """
 {"type":"event_msg","payload":{"type":"user_message","message":"phone question"}}
 {"type":"event_msg","payload":{"type":"agent_message","message":"phone answer"}}
@@ -1063,6 +1113,7 @@ static async Task TestClaudeHandoffPermissionModeAsync()
 """);
     var configStore = new ConfigStore(configPath);
     var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.EnsureTelegramBotIdentity("claude", "claude-token");
     stateStore.SetActiveHandoff("claude", 710, new ActiveHandoffBinding(
         "session", AgentKind.ClaudeCli, "shared-claude", Path.Combine(dir, "missing.jsonl"),
         0, null, DateTimeOffset.UtcNow));
@@ -1075,7 +1126,7 @@ static async Task TestClaudeHandoffPermissionModeAsync()
     {
         await WaitForAsync(
             () => configStore.Snapshot().BotProfiles[0].ApprovalPolicy == "auto"
-                && tmux.PermissionModeCycles.Contains(3),
+                && tmux.PermissionModes.Contains("auto"),
             TimeSpan.FromSeconds(10),
             "Claude live permission mode synchronization");
     }
@@ -1103,16 +1154,17 @@ static async Task TestClaudeTerminalApprovalMenuAsync()
 """);
     var configStore = new ConfigStore(configPath);
     var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.EnsureTelegramBotIdentity("claude", "claude-token");
     stateStore.SetActiveHandoff("claude", 720, new ActiveHandoffBinding(
         "session", AgentKind.ClaudeCli, "approval-claude", Path.Combine(dir, "missing.jsonl"),
         0, null, DateTimeOffset.UtcNow));
     var tmux = new FakeTmuxController("approval-claude")
     {
         PaneText = """
-Do you want to proceed?
- ❯ 1. Yes
-   2. Yes, and don’t ask again for: git commit -m ' *
-   3. No
+Choose a deployment strategy:
+ ❯ 1. Rolling update
+   2. Blue-green deployment
+   3. Cancel
 """
     };
     using var service = new TelegramAgentService(
@@ -1122,7 +1174,8 @@ Do you want to proceed?
     try
     {
         await WaitForAsync(
-            () => telegram.HasSentMessage("claude-token", "Yes, and don’t ask again"),
+            () => telegram.HasSentMessage("claude-token", "Blue-green deployment")
+                && telegram.HasSentMessage("claude-token", "Choose a deployment strategy"),
             TimeSpan.FromSeconds(10),
             "Claude terminal approval buttons");
         telegram.EnqueueCallbackUpdate("claude-token", 2950, 42, 720, "pa:1:1");
@@ -1135,6 +1188,77 @@ Do you want to proceed?
     {
         await service.StopAsync();
     }
+}
+
+static async Task TestTerminalSwitchMenuAsync()
+{
+    string dir = CreateTempDir();
+    string firstWorkspace = Path.Combine(dir, "first");
+    string secondWorkspace = Path.Combine(dir, "second");
+    Directory.CreateDirectory(firstWorkspace);
+    Directory.CreateDirectory(secondWorkspace);
+    string transcript = Path.Combine(dir, "second-session.jsonl");
+    await File.WriteAllTextAsync(transcript, "");
+    using var telegram = await FakeTelegramServer.StartAsync();
+    telegram.AutoClickInlineButtons = false;
+    telegram.EnqueueTextUpdate("codex-token", 2960, 42, 730, "/terminal");
+    telegram.EnqueueCallbackUpdate("codex-token", 2961, 42, 730, "pm:1:1");
+    string configPath = await WriteSingleProfileConfigAsync(dir, telegram, "codex-token", 42, 5);
+    var configStore = new ConfigStore(configPath);
+    var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.EnsureTelegramBotIdentity("codex", "codex-token");
+    stateStore.SetActiveHandoff("codex", 999, new ActiveHandoffBinding(
+        "second-session", AgentKind.CodexCli, "pocketagents-codex-second",
+        transcript, 0, null, DateTimeOffset.UtcNow));
+    var tmux = new FakeTmuxController("pocketagents-codex-first");
+    tmux.Sessions.Clear();
+    tmux.Sessions.Add(new TmuxSessionInfo("pocketagents-codex-first", firstWorkspace));
+    tmux.Sessions.Add(new TmuxSessionInfo("pocketagents-codex-second", secondWorkspace));
+    tmux.Sessions.Add(new TmuxSessionInfo("pocketagents-claude-hidden", dir));
+    using var service = new TelegramAgentService(configStore, stateStore, new AppLog(), tmuxController: tmux);
+    service.Start();
+    try
+    {
+        await WaitForAsync(
+            () => stateStore.GetActiveHandoff("codex", 730)?.TmuxSession == "pocketagents-codex-second"
+                && stateStore.GetAgentSession("codex", 730)?.SessionId == "second-session",
+            TimeSpan.FromSeconds(10),
+            "matching terminal selection");
+        telegram.EnqueueTextUpdate("codex-token", 2962, 42, 730, "/terminal");
+        telegram.EnqueueCallbackUpdate("codex-token", 2963, 42, 730, "pm:2:2");
+        await WaitForAsync(
+            () => tmux.StartedSessions.Count == 1
+                && stateStore.GetActiveHandoff("codex", 730)?.SessionId == "",
+            TimeSpan.FromSeconds(10),
+            "new terminal selection");
+        telegram.EnqueueTextUpdate("codex-token", 2964, 42, 730, "/terminal");
+        telegram.EnqueueCallbackUpdate("codex-token", 2965, 42, 730, "pm:3:4");
+        telegram.EnqueueCallbackUpdate("codex-token", 2966, 42, 730, "pm:4:1");
+        await WaitForAsync(
+            () => tmux.KilledSessions.Contains("pocketagents-codex-second")
+                && stateStore.GetActiveHandoff("codex", 999) is null,
+            TimeSpan.FromSeconds(10),
+            "terminal deletion");
+        int newButtonCount = telegram.CountSentMessages("codex-token", "＋ 新建终端");
+        tmux.Sessions.Clear();
+        telegram.EnqueueTextUpdate("codex-token", 2967, 42, 730, "/terminal");
+        await WaitForAsync(
+            () => telegram.CountSentMessages("codex-token", "＋ 新建终端") > newButtonCount,
+            TimeSpan.FromSeconds(10),
+            "new terminal button without running terminals");
+    }
+    finally
+    {
+        await service.StopAsync();
+    }
+
+    Assert(telegram.HasSentMessage("codex-token", "first｜"), "Codex terminal menu should include first Codex terminal");
+    Assert(telegram.HasSentMessage("codex-token", "second｜"), "Codex terminal menu should include second Codex terminal");
+    Assert(telegram.HasSingleColumnKeyboard("codex-token", "first｜"), "terminal switch buttons should use the full row");
+    Assert(telegram.HasSentMessage("codex-token", "删除终端"), "terminal menu should include the delete manager");
+    Assert(!telegram.HasSentMessage("codex-token", "claude-hidden"), "Codex terminal menu must exclude Claude terminals");
+    Assert(Path.GetFullPath(configStore.Snapshot().BotProfiles[0].Workspace) == Path.GetFullPath(secondWorkspace), "terminal switch should update workspace");
+    Assert(tmux.StartedSessions.Single().StartsWith("pocketagents-codex-", StringComparison.Ordinal), "new terminal must match the Codex bot agent");
 }
 
 static async Task TestTelegramNewCommandStartsFreshSessionAsync()
@@ -1177,6 +1301,7 @@ static async Task TestTelegramNewCommandStartsFreshSessionAsync()
 
     var configStore = new ConfigStore(configPath);
     var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.EnsureTelegramBotIdentity("codex", "codex-token");
     stateStore.SetAgentSession("codex", 777, "old-codex-session");
     var log = new AppLog();
     using var service = new TelegramAgentService(configStore, stateStore, log);
@@ -1244,6 +1369,8 @@ static async Task TestTelegramResetClearsOnlyCurrentProfileChatAsync()
 
     var configStore = new ConfigStore(configPath);
     var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.EnsureTelegramBotIdentity("codex", "codex-token");
+    stateStore.EnsureTelegramBotIdentity("claude", "claude-token");
     stateStore.SetAgentSession("codex", 777, "codex-chat-777");
     stateStore.SetAgentSession("codex", 778, "codex-chat-778");
     stateStore.SetAgentSession("claude", 777, "claude-chat-777");
@@ -1323,6 +1450,8 @@ static async Task TestTelegramStatusReportsCurrentProfileSessionAsync()
 
     var configStore = new ConfigStore(configPath);
     var stateStore = new StateStore(Path.Combine(dir, "state.json"));
+    stateStore.EnsureTelegramBotIdentity("codex", "codex-token");
+    stateStore.EnsureTelegramBotIdentity("claude", "claude-token");
     stateStore.SetAgentSession("codex", 777, "codex-status-session");
     stateStore.SetAgentSession("claude", 777, "claude-status-session");
     var log = new AppLog();
@@ -2131,6 +2260,21 @@ internal sealed class FakeTelegramServer : IDisposable
 
     public int AutoClickInlineButtonIndex { get; set; }
 
+    public bool HasChatAction(string token, long chatId, string action)
+    {
+        return _requests.Any(request =>
+        {
+            if (request.Token != token || request.Method != "sendChatAction") return false;
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(request.Body);
+                return document.RootElement.GetProperty("chat_id").GetInt64() == chatId
+                    && document.RootElement.GetProperty("action").GetString() == action;
+            }
+            catch { return false; }
+        });
+    }
+
     public static Task<FakeTelegramServer> StartAsync()
     {
         int port = GetFreePort();
@@ -2239,7 +2383,7 @@ internal sealed class FakeTelegramServer : IDisposable
         });
     }
 
-    public bool HasReplyKeyboardLayout(string token, int rowCount, int buttonsPerRow)
+    public bool HasReplyKeyboardLayout(string token, int rowCount, int buttonsPerRow, bool allowShortLastRow = false)
     {
         return _requests.Any(request =>
         {
@@ -2259,7 +2403,9 @@ internal sealed class FakeTelegramServer : IDisposable
 
                 JsonElement[] rows = keyboard.EnumerateArray().ToArray();
                 return rows.Length == rowCount
-                    && rows.All(row => row.GetArrayLength() == buttonsPerRow);
+                    && rows.Take(rows.Length - 1).All(row => row.GetArrayLength() == buttonsPerRow)
+                    && (rows[^1].GetArrayLength() == buttonsPerRow
+                        || (allowShortLastRow && rows[^1].GetArrayLength() > 0));
             }
             catch
             {
@@ -2279,6 +2425,23 @@ internal sealed class FakeTelegramServer : IDisposable
                 JsonElement rows = document.RootElement.GetProperty("reply_markup").GetProperty("keyboard");
                 return rows.EnumerateArray().SelectMany(row => row.EnumerateArray()).Any(button =>
                     button.GetProperty("text").GetString() == text);
+            }
+            catch { return false; }
+        });
+    }
+
+    public bool HasTerminalKeyboardRows(string token, string summaryContains)
+    {
+        return _requests.Any(request =>
+        {
+            if (request.Token != token || request.Method != "sendMessage") return false;
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(request.Body);
+                JsonElement rows = document.RootElement.GetProperty("reply_markup").GetProperty("inline_keyboard");
+                return rows.EnumerateArray().Any(row => row.GetArrayLength() == 2
+                    && row[0].GetProperty("text").GetString()?.Contains(summaryContains, StringComparison.Ordinal) == true
+                    && row[1].GetProperty("text").GetString() == "删");
             }
             catch { return false; }
         });
@@ -2649,8 +2812,11 @@ internal sealed class FakeTmuxController(string sessionName) : ITmuxController
 {
     public ConcurrentQueue<string> SentTexts { get; } = new();
     public ConcurrentQueue<int> SelectedChoices { get; } = new();
-    public ConcurrentQueue<int> PermissionModeCycles { get; } = new();
+    public ConcurrentQueue<string> PermissionModes { get; } = new();
     public string PaneText { get; set; } = "";
+    public List<TmuxSessionInfo> Sessions { get; } = [new(sessionName, Directory.GetCurrentDirectory())];
+    public ConcurrentQueue<string> StartedSessions { get; } = new();
+    public ConcurrentQueue<string> KilledSessions { get; } = new();
 
     public bool IsAvailable => true;
 
@@ -2677,10 +2843,10 @@ internal sealed class FakeTmuxController(string sessionName) : ITmuxController
         return Task.CompletedTask;
     }
 
-    public Task CycleClaudePermissionModeAsync(string candidate, int count, CancellationToken cancellationToken)
+    public Task SetClaudePermissionModeAsync(string candidate, string targetMode, CancellationToken cancellationToken)
     {
         if (candidate != sessionName) throw new InvalidOperationException("Unknown fake tmux session.");
-        PermissionModeCycles.Enqueue(count);
+        PermissionModes.Enqueue(targetMode);
         return Task.CompletedTask;
     }
 
@@ -2688,5 +2854,24 @@ internal sealed class FakeTmuxController(string sessionName) : ITmuxController
     {
         if (candidate != sessionName) throw new InvalidOperationException("Unknown fake tmux session.");
         return Task.FromResult(PaneText);
+    }
+
+    public Task<IReadOnlyList<TmuxSessionInfo>> ListSessionsAsync(CancellationToken cancellationToken)
+    {
+        return Task.FromResult<IReadOnlyList<TmuxSessionInfo>>(Sessions);
+    }
+
+    public Task StartSessionAsync(string candidate, string workspace, AgentKind agent, CancellationToken cancellationToken)
+    {
+        StartedSessions.Enqueue(candidate);
+        Sessions.Add(new TmuxSessionInfo(candidate, workspace));
+        return Task.CompletedTask;
+    }
+
+    public Task KillSessionAsync(string candidate, CancellationToken cancellationToken)
+    {
+        KilledSessions.Enqueue(candidate);
+        Sessions.RemoveAll(item => item.SessionName == candidate);
+        return Task.CompletedTask;
     }
 }

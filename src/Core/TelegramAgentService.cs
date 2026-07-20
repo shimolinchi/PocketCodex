@@ -25,6 +25,7 @@ public sealed class TelegramAgentService : IDisposable
     private readonly ConcurrentDictionary<string, PendingMenu> _pendingMenus = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _pendingSidePrompts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HandoffPromptState> _handoffPrompts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _handoffTyping = new(StringComparer.OrdinalIgnoreCase);
     private long _interactionSequence;
     private long _menuSequence;
     private CancellationTokenSource? _stop;
@@ -133,6 +134,7 @@ public sealed class TelegramAgentService : IDisposable
 
     private void StartProfile(BotProfileConfig profile, ProxyConfig proxy, TelegramConfig telegram, CancellationToken parentToken)
     {
+        EnsureWorkspaceMemoryPolicy(profile.EffectiveWorkspace);
         string profileId = profile.EffectiveId;
         if (string.IsNullOrWhiteSpace(profile.BotToken))
         {
@@ -144,6 +146,11 @@ public sealed class TelegramAgentService : IDisposable
         {
             _log.Warn($"Profile '{profileId}' has no allowed Telegram user ID; skipped.");
             return;
+        }
+
+        if (_stateStore.EnsureTelegramBotIdentity(profileId, profile.BotToken))
+        {
+            _log.Info($"Profile '{profileId}' Telegram bot identity changed; stale offset, session, and handoff state cleared.");
         }
 
         CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
@@ -292,6 +299,7 @@ public sealed class TelegramAgentService : IDisposable
             long configuredChatId = long.Parse(profile.AllowedUserId);
             long chatId = _stateStore.GetLastChatId(profile.EffectiveId) ?? configuredChatId;
             profile.Workspace = workspace;
+            EnsureWorkspaceMemoryPolicy(workspace);
             _configStore.Save(config);
             if (_runtimeProfiles.TryGetValue(profile.EffectiveId, out BotProfileConfig? runtimeProfile))
             {
@@ -327,6 +335,7 @@ public sealed class TelegramAgentService : IDisposable
         AppConfig config = _configStore.Snapshot();
         foreach ((string profileId, long chatId, ActiveHandoffBinding binding) in _stateStore.GetActiveHandoffs())
         {
+            ActiveHandoffBinding currentBinding = binding;
             BotProfileConfig? profile = config.BotProfiles.FirstOrDefault(item =>
                 item.Enabled && item.EffectiveId.Equals(profileId, StringComparison.OrdinalIgnoreCase));
             if (profile is null)
@@ -334,27 +343,46 @@ public sealed class TelegramAgentService : IDisposable
                 continue;
             }
 
-            await SyncClaudeTerminalPromptAsync(profile, chatId, binding, config, cancellationToken);
-            if (!File.Exists(binding.TranscriptPath))
+            string scopedKey = HandoffScopedKey(profileId, chatId);
+            using var client = new TelegramClient(profile.BotToken, config.Proxy, config.Telegram);
+            await RenewHandoffTypingAsync(client, chatId, scopedKey, cancellationToken);
+
+            if (!File.Exists(currentBinding.TranscriptPath)
+                && AgentTranscriptLocator.FindLatest(
+                    currentBinding.Agent,
+                    profile.EffectiveWorkspace,
+                    string.IsNullOrWhiteSpace(currentBinding.SessionId) ? currentBinding.StartedAt : null) is { } discovered)
+            {
+                currentBinding = currentBinding with
+                {
+                    SessionId = discovered.SessionId,
+                    TranscriptPath = discovered.TranscriptPath,
+                    TranscriptOffset = 0
+                };
+                _stateStore.SetAgentSession(profileId, chatId, discovered.SessionId);
+                _stateStore.SetActiveHandoff(profileId, chatId, currentBinding);
+            }
+            await SyncClaudeTerminalPromptAsync(profile, chatId, currentBinding, config, cancellationToken);
+            if (!File.Exists(currentBinding.TranscriptPath))
             {
                 continue;
             }
 
-            long fileLength = new FileInfo(binding.TranscriptPath).Length;
-            if (fileLength <= binding.TranscriptOffset)
+            long fileLength = new FileInfo(currentBinding.TranscriptPath).Length;
+            if (fileLength <= currentBinding.TranscriptOffset)
             {
                 continue;
             }
 
             byte[] bytes;
             await using (var stream = new FileStream(
-                binding.TranscriptPath,
+                currentBinding.TranscriptPath,
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete))
             {
-                stream.Seek(binding.TranscriptOffset, SeekOrigin.Begin);
-                bytes = new byte[checked((int)Math.Min(fileLength - binding.TranscriptOffset, 4 * 1024 * 1024))];
+                stream.Seek(currentBinding.TranscriptOffset, SeekOrigin.Begin);
+                bytes = new byte[checked((int)Math.Min(fileLength - currentBinding.TranscriptOffset, 4 * 1024 * 1024))];
                 int read = await stream.ReadAsync(bytes, cancellationToken);
                 if (read != bytes.Length)
                 {
@@ -369,11 +397,10 @@ public sealed class TelegramAgentService : IDisposable
             }
 
             string chunk = System.Text.Encoding.UTF8.GetString(bytes, 0, lastNewline + 1);
-            string? pendingPrompt = binding.PendingMobilePrompt;
-            using var client = new TelegramClient(profile.BotToken, config.Proxy, config.Telegram);
+            string? pendingPrompt = currentBinding.PendingMobilePrompt;
             foreach (string line in chunk.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
-                HandoffTranscriptEvent? item = HandoffTranscriptParser.Parse(binding.Agent, line);
+                HandoffTranscriptEvent? item = HandoffTranscriptParser.Parse(currentBinding.Agent, line);
                 if (item is null)
                 {
                     continue;
@@ -387,9 +414,10 @@ public sealed class TelegramAgentService : IDisposable
 
                 if (item.Choices is { Count: > 0 } choices)
                 {
+                    _handoffTyping.TryRemove(scopedKey, out _);
                     string decisionId = Interlocked.Increment(ref _interactionSequence).ToString("x");
                     _pendingInteractions[decisionId] = new PendingInteraction(
-                        profile.EffectiveId, chatId, choices, null, binding.TmuxSession);
+                        profile.EffectiveId, chatId, choices, null, currentBinding.TmuxSession);
                     var interaction = new AgentRunEvent(
                         "interaction", item.Text, DateTimeOffset.UtcNow,
                         Choices: choices, RequiresResponse: true);
@@ -401,6 +429,14 @@ public sealed class TelegramAgentService : IDisposable
                     continue;
                 }
 
+                if (item.Role == "user")
+                {
+                    await StartHandoffTypingAsync(client, chatId, scopedKey, cancellationToken);
+                }
+                else
+                {
+                    _handoffTyping.TryRemove(scopedKey, out _);
+                }
                 string message = item.Role == "user" ? $"桌面：\n{item.Text}" : item.Text;
                 await SendLongTextAsync(client, chatId, message, cancellationToken);
                 _stateStore.AddTranscript(profileId, chatId, $"handoff-{item.Role}", item.Text);
@@ -409,9 +445,9 @@ public sealed class TelegramAgentService : IDisposable
             _stateStore.SetActiveHandoff(
                 profileId,
                 chatId,
-                binding with
+                currentBinding with
                 {
-                    TranscriptOffset = binding.TranscriptOffset + lastNewline + 1,
+                    TranscriptOffset = currentBinding.TranscriptOffset + lastNewline + 1,
                     PendingMobilePrompt = pendingPrompt
                 });
         }
@@ -429,9 +465,9 @@ public sealed class TelegramAgentService : IDisposable
             return;
         }
 
-        string scopedKey = $"{profile.EffectiveId}:{chatId}";
+        string scopedKey = HandoffScopedKey(profile.EffectiveId, chatId);
         string pane = await _tmuxController.CapturePaneAsync(binding.TmuxSession, cancellationToken);
-        (string Prompt, IReadOnlyList<AgentChoice> Choices)? parsed = ParseClaudeTerminalApproval(pane);
+        (string Prompt, IReadOnlyList<AgentChoice> Choices)? parsed = ParseClaudeTerminalInteraction(pane);
         if (parsed is null)
         {
             if (_handoffPrompts.TryRemove(scopedKey, out HandoffPromptState? stale))
@@ -456,6 +492,7 @@ public sealed class TelegramAgentService : IDisposable
         _handoffPrompts[scopedKey] = new HandoffPromptState(fingerprint, decisionId);
         _pendingInteractions[decisionId] = new PendingInteraction(
             profile.EffectiveId, chatId, parsed.Value.Choices, null, binding.TmuxSession);
+        _handoffTyping.TryRemove(scopedKey, out _);
         using var client = new TelegramClient(profile.BotToken, config.Proxy, config.Telegram);
         var interaction = new AgentRunEvent(
             "interaction", parsed.Value.Prompt, DateTimeOffset.UtcNow,
@@ -467,28 +504,57 @@ public sealed class TelegramAgentService : IDisposable
             cancellationToken);
     }
 
-    private static (string Prompt, IReadOnlyList<AgentChoice> Choices)? ParseClaudeTerminalApproval(string pane)
+    private static (string Prompt, IReadOnlyList<AgentChoice> Choices)? ParseClaudeTerminalInteraction(string pane)
     {
-        int promptIndex = pane.LastIndexOf("Do you want to proceed?", StringComparison.OrdinalIgnoreCase);
-        if (promptIndex < 0)
+        string[] lines = pane.Replace("\r", "", StringComparison.Ordinal).Split('\n');
+        var options = new List<(int Line, int Number, string Label, bool Selected)>();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            Match match = Regex.Match(lines[i], @"^\s*(?<cursor>[❯>])?\s*(?<number>\d+)\.\s+(?<label>.+?)\s*$");
+            if (match.Success && int.TryParse(match.Groups["number"].Value, out int number))
+            {
+                options.Add((i, number, match.Groups["label"].Value, match.Groups["cursor"].Success));
+            }
+        }
+
+        int selectedIndex = options.FindLastIndex(item => item.Selected);
+        if (selectedIndex < 0)
         {
             return null;
         }
 
-        string tail = pane[promptIndex..];
-        var choices = new List<AgentChoice>();
-        foreach (string line in tail.Split('\n'))
+        int first = selectedIndex;
+        while (first > 0
+            && options[first].Number == options[first - 1].Number + 1
+            && options[first].Line - options[first - 1].Line <= 3)
         {
-            Match match = Regex.Match(line, @"^\s*[❯>]?\s*(\d+)\.\s+(.+?)\s*$");
-            if (match.Success)
-            {
-                choices.Add(new AgentChoice(match.Groups[2].Value, match.Groups[1].Value));
-            }
+            first--;
+        }
+        int last = selectedIndex;
+        while (last + 1 < options.Count
+            && options[last + 1].Number == options[last].Number + 1
+            && options[last + 1].Line - options[last].Line <= 3)
+        {
+            last++;
+        }
+        if (last - first + 1 < 2)
+        {
+            return null;
         }
 
-        return choices.Count >= 2
-            ? ("Do you want to proceed?", choices)
-            : null;
+        string prompt = "请选择一个选项";
+        for (int i = options[first].Line - 1; i >= Math.Max(0, options[first].Line - 8); i--)
+        {
+            string candidate = lines[i].Trim();
+            if (candidate.Length == 0 || candidate.All(ch => ch is '─' or '━' or '-' or '=')) continue;
+            prompt = candidate.TrimStart('●', '❯', '>').Trim();
+            break;
+        }
+
+        IReadOnlyList<AgentChoice> choices = options.Skip(first).Take(last - first + 1)
+            .Select(item => new AgentChoice(item.Label, item.Number.ToString()))
+            .ToList();
+        return (prompt, choices);
     }
 
     private static bool PathEquals(string left, string right)
@@ -626,6 +692,10 @@ public sealed class TelegramAgentService : IDisposable
                 case "/memories":
                     await SendMemoryMenuAsync(client, profile, chatId, cancellationToken);
                     break;
+                case "/terminal":
+                case "/terminals":
+                    await SendTerminalMenuAsync(client, profile, chatId, cancellationToken);
+                    break;
                 case "/diff":
                     await SendDiffAsync(client, profile, chatId, cancellationToken);
                     break;
@@ -634,6 +704,7 @@ public sealed class TelegramAgentService : IDisposable
                     break;
                 case "/cancel_handoff":
                 case "/cancelhandoff":
+                    _handoffTyping.TryRemove(HandoffScopedKey(profile.EffectiveId, chatId), out _);
                     if (_stateStore.ClearActiveHandoff(profile.EffectiveId, chatId))
                     {
                         await client.SendMessageAsync(chatId, "已取消桌面终端同步。桌面 CLI 会继续运行。", cancellationToken);
@@ -738,6 +809,7 @@ public sealed class TelegramAgentService : IDisposable
         {
             if (!await _tmuxController.HasSessionAsync(handoff.TmuxSession, cancellationToken))
             {
+                _handoffTyping.TryRemove(HandoffScopedKey(profile.EffectiveId, chatId), out _);
                 _stateStore.ClearActiveHandoff(profile.EffectiveId, chatId);
                 await client.SendMessageAsync(chatId, "桌面 tmux 会话已经结束，已取消移交。下一条消息将创建普通 CLI 会话。", cancellationToken);
                 return;
@@ -747,6 +819,8 @@ public sealed class TelegramAgentService : IDisposable
                 profile.EffectiveId,
                 chatId,
                 handoff with { PendingMobilePrompt = text });
+            await StartHandoffTypingAsync(
+                client, chatId, HandoffScopedKey(profile.EffectiveId, chatId), cancellationToken);
             await _tmuxController.SendTextAsync(handoff.TmuxSession, text, cancellationToken);
             return;
         }
@@ -861,6 +935,21 @@ public sealed class TelegramAgentService : IDisposable
             return;
         }
 
+        if (callbackQuery.Data?.StartsWith("ptd:", StringComparison.Ordinal) == true)
+        {
+            try
+            {
+                await HandleTerminalDeleteCallbackAsync(client, profile, callbackQuery, chatId, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _log.Error($"Profile '{profile.EffectiveId}' terminal deletion failed: {ex.Message}");
+                await client.AnswerCallbackQueryAsync(callbackQuery.Id, "关闭失败", cancellationToken);
+                await client.SendMessageAsync(chatId, $"关闭终端失败：{ex.Message}", cancellationToken);
+            }
+            return;
+        }
+
         if (callbackQuery.Data?.StartsWith("pc:", StringComparison.Ordinal) == true)
         {
             string command = callbackQuery.Data[3..];
@@ -925,6 +1014,7 @@ public sealed class TelegramAgentService : IDisposable
                 }
 
                 string workspace = choice.Value["confirm:".Length..];
+                EnsureWorkspaceMemoryPolicy(workspace);
                 SaveProfileChanges(profile, item => item.Workspace = workspace);
                 _stateStore.ClearAgentSession(profile.EffectiveId, chatId);
                 await CompleteMenuSelectionAsync(client, callbackQuery.Id, chatId, $"工作空间已切换：\n{workspace}", cancellationToken);
@@ -942,16 +1032,12 @@ public sealed class TelegramAgentService : IDisposable
 
             case MenuKind.Approval:
                 string[] approval = choice.Value.Split('|');
-                string previousApproval = _configStore.Snapshot().BotProfiles
-                    .FirstOrDefault(item => item.EffectiveId.Equals(profile.EffectiveId, StringComparison.OrdinalIgnoreCase))
-                    ?.ApprovalPolicy ?? profile.ApprovalPolicy;
                 if (profile.Agent == AgentKind.ClaudeCli
                     && _stateStore.GetActiveHandoff(profile.EffectiveId, chatId) is { } approvalHandoff)
                 {
-                    int cycles = GetClaudePermissionModeCycles(previousApproval, approval[0]);
-                    await _tmuxController.CycleClaudePermissionModeAsync(
+                    await _tmuxController.SetClaudePermissionModeAsync(
                         approvalHandoff.TmuxSession,
-                        cycles,
+                        approval[0],
                         cancellationToken);
                 }
                 SaveProfileChanges(profile, item =>
@@ -985,20 +1071,199 @@ public sealed class TelegramAgentService : IDisposable
                     await SaveMemoryAsync(client, profile, config.Proxy, config.Telegram, chatId, cancellationToken);
                 }
                 return;
+
+            case MenuKind.Terminal:
+                if (choice.Value == "new")
+                {
+                    await StartTerminalAsync(client, profile, callbackQuery.Id, chatId, cancellationToken);
+                    return;
+                }
+                if (choice.Value == "delete-menu")
+                {
+                    await client.AnswerCallbackQueryAsync(callbackQuery.Id, "选择要关闭的终端", cancellationToken);
+                    await SendTerminalDeleteMenuAsync(client, profile, chatId, cancellationToken);
+                    return;
+                }
+                await SwitchTerminalAsync(client, profile, callbackQuery.Id, chatId, choice.Value, cancellationToken);
+                return;
+
+            case MenuKind.TerminalDelete:
+                await DeleteTerminalAsync(client, profile, callbackQuery.Id, chatId, choice.Value, cancellationToken);
+                return;
         }
     }
 
-    private static int GetClaudePermissionModeCycles(string current, string target)
+    private async Task HandleTerminalDeleteCallbackAsync(
+        TelegramClient client,
+        BotProfileConfig profile,
+        TelegramCallbackQuery callbackQuery,
+        long chatId,
+        CancellationToken cancellationToken)
     {
-        string[] modes = ["manual", "acceptEdits", "plan", "auto", "dontAsk"];
-        int currentIndex = Array.FindIndex(modes, mode => mode.Equals(current, StringComparison.OrdinalIgnoreCase));
-        int targetIndex = Array.FindIndex(modes, mode => mode.Equals(target, StringComparison.OrdinalIgnoreCase));
-        if (currentIndex < 0 || targetIndex < 0)
+        if (!TryParseTerminalDeleteCallback(callbackQuery.Data, out string menuId, out int choiceIndex)
+            || !_pendingMenus.TryRemove(menuId, out PendingMenu? menu)
+            || menu.Kind != MenuKind.Terminal
+            || !menu.ProfileId.Equals(profile.EffectiveId, StringComparison.OrdinalIgnoreCase)
+            || menu.ChatId != chatId
+            || choiceIndex < 0
+            || choiceIndex >= menu.Choices.Count
+            || menu.Choices[choiceIndex].Value == "new")
         {
-            return 0;
+            await client.AnswerCallbackQueryAsync(callbackQuery.Id, "这个终端菜单已过期", cancellationToken);
+            return;
         }
 
-        return (targetIndex - currentIndex + modes.Length) % modes.Length;
+        string sessionName = menu.Choices[choiceIndex].Value;
+        await DeleteTerminalAsync(client, profile, callbackQuery.Id, chatId, sessionName, cancellationToken);
+    }
+
+    private async Task DeleteTerminalAsync(
+        TelegramClient client,
+        BotProfileConfig profile,
+        string callbackId,
+        long chatId,
+        string sessionName,
+        CancellationToken cancellationToken)
+    {
+        await _tmuxController.KillSessionAsync(sessionName, cancellationToken);
+        foreach ((string boundProfile, long boundChat, ActiveHandoffBinding binding) in _stateStore.GetActiveHandoffs()
+                     .Where(item => item.Binding.TmuxSession == sessionName))
+        {
+            _stateStore.ClearActiveHandoff(boundProfile, boundChat);
+            _stateStore.ClearAgentSession(boundProfile, boundChat);
+        }
+        await client.AnswerCallbackQueryAsync(callbackId, "已关闭", cancellationToken);
+        await client.SendMessageAsync(chatId, $"已关闭终端：{sessionName}", cancellationToken);
+        await SendTerminalMenuAsync(client, profile, chatId, cancellationToken);
+    }
+
+    private async Task SendTerminalMenuAsync(
+        TelegramClient client,
+        BotProfileConfig profile,
+        long chatId,
+        CancellationToken cancellationToken)
+    {
+        string prefix = profile.Agent == AgentKind.CodexCli ? "pocketagents-codex-" : "pocketagents-claude-";
+        IReadOnlyList<TmuxSessionInfo> sessions = (await _tmuxController.ListSessionsAsync(cancellationToken))
+            .Where(item => item.SessionName.StartsWith(prefix, StringComparison.Ordinal))
+            .ToList();
+        ActiveHandoffBinding? current = _stateStore.GetActiveHandoff(profile.EffectiveId, chatId);
+        var choices = sessions.Select(item => new MenuChoice(
+            $"{(current?.TmuxSession == item.SessionName ? "● " : "")}{SummarizeTerminalWorkspace(item.Workspace)}｜{item.SessionName[^Math.Min(10, item.SessionName.Length)..]}",
+            item.SessionName)).ToList();
+        choices.Add(new MenuChoice("＋ 新建终端", "new"));
+        if (sessions.Count > 0)
+        {
+            choices.Add(new MenuChoice("删除终端", "delete-menu"));
+        }
+        await SendMenuAsync(
+            client, profile, chatId, MenuKind.Terminal,
+            $"选择 {profile.Agent} 桌面终端\n当前：{current?.TmuxSession ?? "未绑定"}",
+            choices, cancellationToken, onePerRow: true);
+    }
+
+    private async Task SendTerminalDeleteMenuAsync(
+        TelegramClient client,
+        BotProfileConfig profile,
+        long chatId,
+        CancellationToken cancellationToken)
+    {
+        string prefix = profile.Agent == AgentKind.CodexCli ? "pocketagents-codex-" : "pocketagents-claude-";
+        IReadOnlyList<MenuChoice> choices = (await _tmuxController.ListSessionsAsync(cancellationToken))
+            .Where(item => item.SessionName.StartsWith(prefix, StringComparison.Ordinal))
+            .Select(item => new MenuChoice($"删 {SummarizeTerminalWorkspace(item.Workspace)}", item.SessionName))
+            .ToList();
+        if (choices.Count == 0)
+        {
+            await client.SendMessageAsync(chatId, "当前没有可以关闭的终端。", cancellationToken);
+            return;
+        }
+        await SendMenuAsync(
+            client, profile, chatId, MenuKind.TerminalDelete,
+            "选择要关闭的终端", choices, cancellationToken, onePerRow: true);
+    }
+
+    private static string SummarizeTerminalWorkspace(string workspace)
+    {
+        string full = Path.GetFullPath(workspace);
+        string[] parts = full.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length switch
+        {
+            0 => full,
+            1 => $"../{parts[0]}",
+            _ => $"../{parts[^2]}/{parts[^1]}"
+        };
+    }
+
+    private async Task StartTerminalAsync(
+        TelegramClient client,
+        BotProfileConfig profile,
+        string callbackId,
+        long chatId,
+        CancellationToken cancellationToken)
+    {
+        string workspace = Path.GetFullPath(profile.EffectiveWorkspace);
+        EnsureWorkspaceMemoryPolicy(workspace);
+        string agentName = profile.Agent == AgentKind.CodexCli ? "codex" : "claude";
+        string suffix = Guid.NewGuid().ToString("N")[..10];
+        string sessionName = $"pocketagents-{agentName}-{suffix}";
+        await _tmuxController.StartSessionAsync(sessionName, workspace, profile.Agent, cancellationToken);
+        _stateStore.ClearAgentSession(profile.EffectiveId, chatId);
+        _stateStore.SetActiveHandoff(profile.EffectiveId, chatId, new ActiveHandoffBinding(
+            "", profile.Agent, sessionName, "", 0, null, DateTimeOffset.UtcNow));
+        await CompleteMenuSelectionAsync(
+            client, callbackId, chatId,
+            $"已新建并切换到 {profile.Agent} 终端。\n工作空间：{workspace}\n下一条消息将直接发送到新终端。",
+            cancellationToken);
+    }
+
+    private async Task SwitchTerminalAsync(
+        TelegramClient client,
+        BotProfileConfig profile,
+        string callbackId,
+        long chatId,
+        string sessionName,
+        CancellationToken cancellationToken)
+    {
+        string prefix = profile.Agent == AgentKind.CodexCli ? "pocketagents-codex-" : "pocketagents-claude-";
+        TmuxSessionInfo? terminal = (await _tmuxController.ListSessionsAsync(cancellationToken))
+            .FirstOrDefault(item => item.SessionName == sessionName && item.SessionName.StartsWith(prefix, StringComparison.Ordinal));
+        if (terminal is null)
+        {
+            throw new InvalidOperationException("所选终端已经结束或不属于当前机器人。 ");
+        }
+
+        ActiveHandoffBinding? known = _stateStore.GetActiveHandoffs()
+            .Where(item => item.Binding.Agent == profile.Agent && item.Binding.TmuxSession == sessionName)
+            .Select(item => item.Binding)
+            .FirstOrDefault();
+        (string SessionId, string TranscriptPath)? located = known is null
+            ? AgentTranscriptLocator.FindLatest(profile.Agent, terminal.Workspace)
+            : (known.SessionId, known.TranscriptPath);
+        if (located is null || !File.Exists(located.Value.TranscriptPath))
+        {
+            throw new InvalidOperationException("找到了终端，但还没有找到对应的 CLI 会话记录。请先在该终端发送一条消息后重试。");
+        }
+
+        EnsureWorkspaceMemoryPolicy(terminal.Workspace);
+        SaveProfileChanges(profile, item => item.Workspace = terminal.Workspace);
+        string promptKey = $"{profile.EffectiveId}:{chatId}";
+        if (_handoffPrompts.TryRemove(promptKey, out HandoffPromptState? oldPrompt))
+        {
+            _pendingInteractions.TryRemove(oldPrompt.DecisionId, out _);
+        }
+        _stateStore.SetAgentSession(profile.EffectiveId, chatId, located.Value.SessionId);
+        _stateStore.SetActiveHandoff(profile.EffectiveId, chatId, new ActiveHandoffBinding(
+            located.Value.SessionId,
+            profile.Agent,
+            sessionName,
+            located.Value.TranscriptPath,
+            new FileInfo(located.Value.TranscriptPath).Length,
+            null,
+            DateTimeOffset.UtcNow));
+        await CompleteMenuSelectionAsync(
+            client, callbackId, chatId,
+            $"已切换桌面终端：\n{terminal.Workspace}\n{sessionName}", cancellationToken);
     }
 
     private static async Task CompleteMenuSelectionAsync(
@@ -1157,14 +1422,17 @@ public sealed class TelegramAgentService : IDisposable
         MenuKind kind,
         string text,
         IReadOnlyList<MenuChoice> choices,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool onePerRow = false)
     {
         string menuId = Interlocked.Increment(ref _menuSequence).ToString("x");
         _pendingMenus[menuId] = new PendingMenu(kind, profile.EffectiveId, chatId, choices);
         await client.SendMessageAsync(
             chatId,
             text,
-            BuildMenuKeyboard(menuId, choices, onePerRow: kind == MenuKind.Model),
+            kind == MenuKind.Terminal
+                ? BuildTerminalKeyboard(menuId, choices)
+                : BuildMenuKeyboard(menuId, choices, onePerRow: onePerRow || kind == MenuKind.Model),
             cancellationToken);
     }
 
@@ -1178,6 +1446,18 @@ public sealed class TelegramAgentService : IDisposable
         _configStore.Save(config);
     }
 
+    private void EnsureWorkspaceMemoryPolicy(string workspace)
+    {
+        try
+        {
+            WorkspaceMemoryPolicy.Ensure(workspace);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Unable to install unified memory policy in '{workspace}': {ex.Message}");
+        }
+    }
+
     private async Task SaveMemoryAsync(
         TelegramClient client,
         BotProfileConfig profile,
@@ -1187,7 +1467,7 @@ public sealed class TelegramAgentService : IDisposable
         CancellationToken cancellationToken)
     {
         string memoryFile = MemoryFileName(profile);
-        string prompt = $"请按项目记忆规范更新工作空间中的 {memoryFile}：先读取 MEMORY.md、AGENTS.md 和 CLAUDE.md，再把三者及当前会话中长期有效的用户偏好、项目约定、架构决策、已验证事实和未完成事项合并进 MEMORY.md；删除已失效或重复内容。不要保存密钥、令牌、完整对话、临时日志、一次性报错或未经验证的猜测。AGENTS.md 和 CLAUDE.md 只作为 Agent 入口，不要把项目记忆重复写回它们。";
+        string prompt = $"请按统一记忆规范整理记忆：先读取 ~/.pocketagents/MEMORY.md 以及当前工作空间的 MEMORY.md、AGENTS.md、CLAUDE.md。把跨项目长期有效的用户偏好和通用约定合并到 ~/.pocketagents/MEMORY.md；把当前项目的约定、架构决策、验证事实和未完成事项合并到工作空间 MEMORY.md。分别删除失效、已解决、无关和重复内容并压缩措辞，但不要删除重要记忆。不要保存密钥、令牌、完整对话、临时日志、一次性报错或未经验证的猜测。不要把记忆写回 AGENTS.md 或 CLAUDE.md。";
         await client.SendMessageAsync(chatId, $"正在整理并保存到 {memoryFile}...", cancellationToken);
         _ = Task.Run(() => RunQueuedChatWorkAsync(
             profile,
@@ -1209,7 +1489,7 @@ public sealed class TelegramAgentService : IDisposable
             profile,
             chatId,
             MenuKind.Memory,
-            "项目记忆：MEMORY.md + AGENTS.md + CLAUDE.md",
+            "记忆：永久记忆 + 当前工作空间记忆",
             [new MenuChoice("读取记忆", "read"), new MenuChoice("保存记忆", "save")],
             cancellationToken);
     }
@@ -1220,14 +1500,19 @@ public sealed class TelegramAgentService : IDisposable
         long chatId,
         CancellationToken cancellationToken)
     {
-        string[] memoryFiles = ["MEMORY.md", "AGENTS.md", "CLAUDE.md"];
+        var memoryFiles = new (string File, string Path)[]
+        {
+            ("永久记忆 ~/.pocketagents/MEMORY.md", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".pocketagents", "MEMORY.md")),
+            ("工作空间 MEMORY.md", Path.Combine(profile.EffectiveWorkspace, "MEMORY.md")),
+            ("工作空间 AGENTS.md", Path.Combine(profile.EffectiveWorkspace, "AGENTS.md")),
+            ("工作空间 CLAUDE.md", Path.Combine(profile.EffectiveWorkspace, "CLAUDE.md"))
+        };
         var existing = memoryFiles
-            .Select(file => (File: file, Path: Path.Combine(profile.EffectiveWorkspace, file)))
             .Where(item => File.Exists(item.Path))
             .ToList();
         if (existing.Count == 0)
         {
-            await client.SendMessageAsync(chatId, "当前工作空间中没有 MEMORY.md、AGENTS.md 或 CLAUDE.md。", cancellationToken);
+            await client.SendMessageAsync(chatId, "当前没有永久记忆或工作空间记忆。", cancellationToken);
             return;
         }
 
@@ -1527,6 +1812,7 @@ PocketAgents 常用命令：
 /model 用按钮切换模型
 /permissions 用按钮切换审批模式
 /memory 读取或保存项目记忆
+/terminal 用按钮切换当前桌面终端
 /diff 查看当前工作区差异
 /btw <问题> 在临时 fork 中开始侧对话
 /cancel_handoff 取消桌面终端双向同步
@@ -1549,8 +1835,9 @@ PocketAgents 常用命令：
         {
             Keyboard =
             [
-                [Button("/status"), Button("/workspace"), Button("/cc")],
-                [Button("/model"), Button("/permissions"), Button("/memory")]
+                [Button("/status"), Button("/workspace"), Button("/terminal")],
+                [Button("/cc"), Button("/model"), Button("/permissions")],
+                [Button("/memory")]
             ],
             ResizeKeyboard = true,
             IsPersistent = true
@@ -1637,6 +1924,30 @@ PocketAgents 常用命令：
         return new InlineKeyboardMarkup { InlineKeyboard = rows };
     }
 
+    private static InlineKeyboardMarkup BuildTerminalKeyboard(string menuId, IReadOnlyList<MenuChoice> choices)
+    {
+        var rows = new List<List<InlineKeyboardButton>>();
+        for (int i = 0; i < choices.Count; i++)
+        {
+            rows.Add(
+            [
+                new InlineKeyboardButton { Text = TrimButtonText(choices[i].Label, 64), CallbackData = $"pm:{menuId}:{i}" }
+            ]);
+        }
+        return new InlineKeyboardMarkup { InlineKeyboard = rows };
+    }
+
+    private static bool TryParseTerminalDeleteCallback(string? data, out string menuId, out int choiceIndex)
+    {
+        menuId = "";
+        choiceIndex = -1;
+        if (string.IsNullOrWhiteSpace(data)) return false;
+        string[] parts = data.Split(':');
+        if (parts.Length != 3 || parts[0] != "ptd") return false;
+        menuId = parts[1];
+        return int.TryParse(parts[2], out choiceIndex);
+    }
+
     private static bool TryParseMenuCallback(string? data, out string menuId, out int choiceIndex)
     {
         menuId = "";
@@ -1720,6 +2031,42 @@ PocketAgents 常用命令：
         }
     }
 
+    private static string HandoffScopedKey(string profileId, long chatId) => $"{profileId}:{chatId}";
+
+    private async Task StartHandoffTypingAsync(
+        TelegramClient client,
+        long chatId,
+        string scopedKey,
+        CancellationToken cancellationToken)
+    {
+        _handoffTyping[scopedKey] = DateTimeOffset.UtcNow.AddSeconds(4);
+        try
+        {
+            await client.SendChatActionAsync(chatId, "typing", cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // A transient chat-action failure must not block the actual terminal prompt.
+        }
+    }
+
+    private async Task RenewHandoffTypingAsync(
+        TelegramClient client,
+        long chatId,
+        string scopedKey,
+        CancellationToken cancellationToken)
+    {
+        if (_handoffTyping.TryGetValue(scopedKey, out DateTimeOffset nextSend)
+            && nextSend <= DateTimeOffset.UtcNow)
+        {
+            await StartHandoffTypingAsync(client, chatId, scopedKey, cancellationToken);
+        }
+    }
+
     private static async Task SafeWaitAsync(Task task)
     {
         try
@@ -1765,7 +2112,9 @@ internal enum MenuKind
     Model,
     Approval,
     CcSwitch,
-    Memory
+    Memory,
+    Terminal,
+    TerminalDelete
 }
 
 internal sealed record MenuChoice(string Label, string Value);

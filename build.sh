@@ -179,6 +179,7 @@ set-option -g status off
 set-option -g prefix None
 set-option -g prefix2 None
 set-option -g mouse off
+set-option -g terminal-overrides '*:smcup@:rmcup@'
 set-option -s set-clipboard external
 TMUX
 find "$TMUX_PACKAGE_ROOT/extracted" \( -type f -o -type l \) \( -name 'libevent_core-*.so.*' -o -name 'libutempter.so.*' -o -name 'libtinfo.so.*' \) \
@@ -207,7 +208,12 @@ export PYINSTALLER_RESET_ENVIRONMENT=1
 unset _PYI_APPLICATION_HOME_DIR _PYI_ARCHIVE_FILE _PYI_PARENT_PROCESS_LEVEL _PYI_SPLASH_IPC _MEIPASS2 LD_LIBRARY_PATH_ORIG || true
 export POCKETAGENTS_SERVICE_PATH="$SCRIPT_DIR/service/PocketAgents.Service"
 export POCKETAGENTS_TMUX_PATH="$SCRIPT_DIR/tools/tmux/bin/tmux"
+export POCKETAGENTS_LAUNCHER_PATH="$SCRIPT_DIR/PocketAgents"
+export PATH="$SCRIPT_DIR/tools/xclip/bin:$PATH"
 export LD_LIBRARY_PATH="$SCRIPT_DIR/tools/tmux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [[ "${1-}" == "--tmux-cli" && "${2-}" == "CodexCli" && "${3-}" == "--" ]]; then
+  exec "$SCRIPT_DIR/gui/PocketAgents.GUI" "$1" "$2" "$3" --no-alt-screen "${@:4}"
+fi
 exec "$SCRIPT_DIR/gui/PocketAgents.GUI" "$@"
 SH
 chmod +x "$PACKAGE_DIR/PocketAgents" "$PACKAGE_SERVICE_DIR/PocketAgents.Service" "$PACKAGE_GUI_DIR/PocketAgents.GUI" "$PACKAGE_TMUX_DIR/bin/tmux" "$PACKAGE_XCLIP_DIR/bin/xclip"

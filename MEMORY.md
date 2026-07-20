@@ -1,68 +1,36 @@
 # PocketAgents Memory
 
-Last updated: 2026-07-10
+Last updated: 2026-07-20
 
-## Current Progress
+## Product Direction
 
-Estimated completion: 95%.
+- Target is a portable Ubuntu 24 x86_64 release that opens the Qt GUI with one command and can be copied between hosts; an installer comes later. Codex CLI or Claude Code CLI remains a host prerequisite.
+- GUI must open before first-run configuration. Run is controlled only by the lower-left switch; invalid configuration is reported after clicking. Preserve the restrained desktop design, full information display, themed selectors, wheel-safe inputs, editable bot profiles, and font settings.
+- Separate Telegram profiles route Codex and Claude independently. Sessions, offsets, handoffs, models, permissions, and terminal lists must never cross Agent/profile/chat/bot-token boundaries. State stores only a token fingerprint; changing a profile token clears that bot's stale offset, chat/session, transcript, and handoff bindings.
 
-Implemented and verified:
-- Ubuntu service path is now `src/Service/Service.csproj`.
-- Qt desktop GUI lives in `apps/QtDesktop/app.py`.
-- Build output launchers:
-  - `./dist/QtDesktop.sh`
-  - `./apps/QtDesktop/run.sh`
-- Service launch command:
-  - `dotnet run --project src/Service/Service.csproj -- --home ~/.pocketagents`
-- Portable Ubuntu x86_64 release is generated under `dist/PocketAgents-linux-x64` and archived as `dist/PocketAgents-linux-x64.tar.gz`.
-- The copied release includes the Python/PySide6 and .NET runtimes and starts through `./PocketAgents`.
-- The GUI opens before configuration, reports `等待配置`, and disables Run until an enabled profile is complete.
-- Qt switches use a white knob with red/green state tracks; the default window is `1000x760`.
-- Combo boxes and numeric inputs ignore wheel changes, and themed popup colors cover Telegram selectors.
-- Bot profiles can be added and deleted; at least one profile is retained.
-- Appearance settings persist font family, size, and weight.
-- The always-clickable service switch now replaces the lower-left status text; invalid configuration is reported after clicking rather than disabling the switch.
-- Telegram help and common keyboards are agent-specific and sourced from the current Codex and Claude command documentation.
-- Telegram inline menus can switch workspace, cc-switch provider, Codex CLI catalog models, Claude cc-switch-mapped models, and permission modes; changes persist to the profile and sync back into the GUI.
-- `/memory` and `/memories` read `MEMORY.md`, `AGENTS.md`, and `CLAUDE.md` regardless of the active agent. Save consolidates durable information from all three into canonical `MEMORY.md` without duplicating it back into agent entry files.
-- `/diff` returns tracked workspace changes; `/btw <question>` uses a Codex app-server ephemeral thread fork and preserves the main session binding.
-- GUI startup installs Claude `/handoff`, Codex `$handoff`, and interactive shell functions that launch the real CLI in the bundled tmux runtime (non-interactive CLI commands bypass tmux). Handoff binds the exact tmux pane/session/workspace, mirrors desktop JSONL conversation events to Telegram, injects mobile prompts into the same TUI, and remains active until `/cancel_handoff` without terminating the desktop CLI. It uses the matching bot's most recent authorized chat or its configured Telegram ID when no prior chat exists.
-- Successful handoff activation is intentionally silent on Telegram; the desktop command returns only `移交成功。`. Desktop-originated messages cannot appear as Telegram user bubbles because the Bot API cannot impersonate a user, so they remain bot messages prefixed with `桌面：`. The bundled tmux configuration keeps its status bar disabled.
-- The tmux wrapper is intentionally transparent beyond synchronization: it removes `TMUX` from the managed CLI environment, restores the outer terminal's `TERM`, keeps only `POCKETAGENTS_TMUX_SESSION`, hides the status bar, disables tmux prefix keys and mouse handling, and leaves clipboard ownership external so CLI OSC 52 reaches the terminal without tmux writing the clipboard itself.
-- The Ubuntu portable package bundles standard `xclip` and prepends it only to managed CLI processes. Claude uses this normal X11 clipboard helper instead of tmux buffers or terminal-dependent OSC 52; tmux remains uninvolved in copy/paste and the host does not need a separate xclip installation.
-- GUI startup installs an exact Claude `Bash(<launcher> --handoff-request --home <home> --agent ClaudeCli)` rule in both `/handoff` frontmatter (`allowed-tools`) and user `~/.claude/settings.json` (`permissions.allow`). It preserves unrelated settings, replaces stale PocketAgents rules idempotently, and allows handoff in manual, plan, auto, and dontAsk modes without invoking the auto classifier. Managed policy deny rules still take precedence.
-- The outer packaged launcher resets inherited PyInstaller state before every GUI/headless invocation, and managed CLI children explicitly drop `_PYI_*`, `_MEIPASS2`, and packaged library-path variables. This is required so `/handoff` can launch PocketAgents again from a CLI originally started by the packaged GUI without failing to import Shiboken. The build smoke test restarts the copied package under deliberately contaminated PyInstaller environment variables.
-- Current Claude Code releases may not export `CLAUDE_SESSION_ID`. During `/handoff`, Claude writes the local-command event to its current JSONL before running the shell expansion, so the launcher falls back to the most recently updated non-subagent Claude transcript whose parsed `cwd` matches the current workspace and reads its `sessionId`; it does not blindly select a session from another workspace.
-- Claude `AskUserQuestion` and numbered Plan menus support up to eight options; three choices gain a fourth `Chat with Claude` button, covered by a fourth-option stdin regression test.
-- First-run config initialization:
-  - `dotnet run --project src/Service/Service.csproj -- --init-config --home ~/.pocketagents`
-- Separate Telegram bot profiles route independently to Codex CLI and Claude Code CLI.
-- Telegram inline buttons handle CLI selective interactions, including approval prompts and Claude plan menus.
-- Telegram common commands remain in the bottom persistent Reply Keyboard and display the original slash commands (`/status`, `/workspace`, `/cc`, `/model`, `/permissions`, `/memory`). Clicking creates a genuine user `/command` message and routes it normally.
-- Active Claude tmux handoffs parse JSONL `AskUserQuestion` tool calls into Telegram buttons, including Claude's `Type something.` and `Chat about this` entries. Selecting a button drives the existing terminal menu with tmux arrow keys and Enter instead of pasting a numeric response.
-- Active Claude handoffs also inspect the tmux pane read-only for TUI-only `Do you want to proceed?` approval menus that are absent from JSONL, mirror their numbered choices to Telegram once, and drive the original terminal selection with arrow keys and Enter.
-- Changing `/permissions` for an active Claude handoff now updates both persisted profile configuration and the live Claude TUI by sending the required number of Shift+Tab mode-cycle keys to its tmux session.
-- Sessions and Telegram offsets are scoped by `profileId + chatId`.
-- `/help`, `/new`, `/reset`, and `/status` are profile-specific.
-- `/status` has a regression test ensuring Codex and Claude sessions do not cross between bots.
-- Windows command shim helpers and `win-x64` publish path are covered by tests/static checks.
-- Module naming has been moved away from the old `PocketCodex.App` active tree.
+## Telegram And CLI
 
-Verified commands:
-- `dotnet run --project tests/Core.Tests/Core.Tests.csproj`
-- `./build.sh`
-- `POCKETAGENTS_REAL_CLI_TEST=1 dotnet run --project tests/Core.Tests/Core.Tests.csproj`
-- `dotnet publish src/Service/Service.csproj -c Release -r win-x64 --self-contained false -o /tmp/pocketagents-service-win-x64-audit`
-- `POCKETAGENTS_PLATFORM_OVERRIDE=Windows POCKETAGENTS_DIST_SERVICE_DIR=/tmp/pocketagents-service-win-x64-audit python3 apps/QtDesktop/app.py --print-service-command '/tmp/pocket agents home'`
+- Persistent common keyboard uses real slash commands: `/status`, `/workspace`, `/terminal`, `/cc`, `/model`, `/permissions`, `/memory`. `/help`, `/new`, `/reset`, `/diff`, `/btw`, file sending, and `/cancel_handoff` remain supported.
+- Inline menus switch workspace, cc-switch provider, model, permission mode, memory action, and terminal. Codex models come from Codex `/model`; Claude mappings come from cc-switch.
+- `/permissions` on an active Claude handoff reads the real footer, sends one Shift+Tab at a time, waits for redraw, and verifies the target before saving.
+- Claude JSONL `AskUserQuestion` and generic visible TUI menus are mirrored to Telegram buttons. Generic detection requires a prompt plus at least two consecutive numbered options and a `❯` selected item; selection drives the original tmux menu with keys, independent of fixed wording.
 
-Latest Windows command simulation output:
+## Terminal Handoff
 
-```bash
-/tmp/pocketagents-service-win-x64-audit/PocketAgents.Service.exe --home "/tmp/pocket agents home"
-```
+- Interactive shell wrappers launch every Codex/Claude invocation in a unique bundled tmux session with no tmux status bar, prefix, or mouse ownership. Interactive Codex always receives the official `--no-alt-screen` flag, and tmux overrides `smcup/rmcup` for every terminal so the tmux client also stays on the main screen. Thus the outer terminal owns scrollback, normal left-drag selection, and `Ctrl+Shift+C`; tmux never auto-copies on mouse release. Bundled `xclip` remains available for Claude clipboard access.
+- `$handoff`/`/handoff` binds the exact workspace, session, transcript, and tmux terminal. Desktop and Telegram messages remain bidirectional until `/cancel_handoff`; activation is silent in Telegram. Bot API cannot impersonate a user, so desktop-originated messages are bot messages.
+- During an active terminal handoff, a mobile prompt immediately starts Telegram's `typing` chat action; it renews every four seconds while the CLI works and stops on an assistant reply, interaction menu, cancellation, terminal switch, or terminal loss. Chat-action failures never block delivery to tmux.
+- Telegram inline keyboards cannot control unequal column widths. `/terminal` therefore uses full-row switch buttons with fixed trailing path summaries (`../workspace/DeformableDexGrasp`), always shows `新建终端`, and provides a separate single-column `删除终端` menu. Deleting closes tmux/Agent and clears bindings. New terminals open a visible desktop window and bind immediately.
+- `TmuxController` supplies bundled `tools/tmux/lib` itself. Packaged relaunches clear inherited PyInstaller variables. Claude handoff permission rules are installed idempotently. Claude transcript fallback matches the current workspace when `CLAUDE_SESSION_ID` is absent.
 
-## Remaining Gap
+## Unified Memory
 
-The main remaining unverified requirement is a real Windows runtime launch of the Windows Qt GUI/service. This Ubuntu machine currently does not have `pwsh`, `powershell`, or `wine`, so Windows can only be verified through publish output, static checks, and command simulation here.
+- Canonical memory has two scopes: permanent cross-project memory at `~/.pocketagents/MEMORY.md`, and project memory at workspace `MEMORY.md`. Every new conversation reads both plus workspace `AGENTS.md`/`CLAUDE.md` before its first substantive response. Every completed substantive turn automatically classifies, saves, deduplicates, and compacts both scopes before the final response.
+- PocketAgents preserves user content while maintaining marked policy blocks in workspace and global Codex/Claude instruction files. It installs Codex and Claude `project-memory` skills plus Claude `/project-memory`. Managed/global Claude configuration disables private auto-memory.
+- Before the final response of every substantive conversation, merge durable additions and compact `MEMORY.md`. Remove obsolete, resolved, duplicate, incidental, and unrelated details; retain critical preferences, constraints, architecture decisions, verified operational facts, and unfinished work. Target about 3,000 Chinese characters or 1,500 English words as a soft limit; compress before deleting and never remove essentials solely for length. Never store secrets, credentials, raw conversations, transient logs, one-off errors, or guesses.
 
-Do not mark the overall task as 100% complete until a real Windows environment is available or the user accepts that limitation.
+## Verification And Constraints
+
+- Main verification: `dotnet run --project tests/Core.Tests/Core.Tests.csproj`, `python3 apps/QtDesktop/app.py --self-test`, skill validation, and `./build.sh`. Portable output is `dist/PocketAgents-linux-x64.tar.gz`.
+- Tests cover routing, profile isolation, handoff, generic TUI choices, live Claude permission switching, terminal Agent filtering/single-column layout/new sessions, memory policy idempotence, Windows shims, and packaging checks.
+- Do not claim overall 100% completion until the Windows GUI/service is launched on a real Windows host or the user accepts static/publish-only Windows verification.

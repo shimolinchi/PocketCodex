@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace PocketAgents.Core;
@@ -27,6 +29,31 @@ public sealed class StateStore
         lock (_sync)
         {
             return _state.TelegramOffsets.TryGetValue(profileId, out long offset) ? offset : 0;
+        }
+    }
+
+    public bool EnsureTelegramBotIdentity(string profileId, string botToken)
+    {
+        string fingerprint = Convert.ToHexString(
+            SHA256.HashData(Encoding.UTF8.GetBytes(botToken.Trim())));
+
+        lock (_sync)
+        {
+            if (_state.TelegramBotFingerprints.TryGetValue(profileId, out string? current)
+                && current.Equals(fingerprint, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            _state.TelegramBotFingerprints[profileId] = fingerprint;
+            _state.TelegramOffsets.Remove(profileId);
+            _state.LastChatIds.Remove(profileId);
+            RemoveScopedEntries(_state.AgentSessions, profileId);
+            RemoveScopedEntries(_state.ActiveHandoffs, profileId);
+            _state.Transcripts.RemoveAll(item =>
+                item.ProfileId.Equals(profileId, StringComparison.OrdinalIgnoreCase));
+            Save();
+            return true;
         }
     }
 
@@ -162,6 +189,17 @@ public sealed class StateStore
         return $"{profileId}:{chatId}";
     }
 
+    private static void RemoveScopedEntries<T>(Dictionary<string, T> entries, string profileId)
+    {
+        string prefix = $"{profileId}:";
+        foreach (string key in entries.Keys
+                     .Where(key => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                     .ToList())
+        {
+            entries.Remove(key);
+        }
+    }
+
     private AppState Load()
     {
         if (!File.Exists(_path))
@@ -190,6 +228,8 @@ public sealed class StateStore
 
 public sealed class AppState
 {
+    public Dictionary<string, string> TelegramBotFingerprints { get; set; } = [];
+
     public Dictionary<string, long> TelegramOffsets { get; set; } = [];
 
     public Dictionary<string, long> LastChatIds { get; set; } = [];

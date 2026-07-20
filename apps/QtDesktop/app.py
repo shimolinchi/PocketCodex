@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import hashlib
 import os
 import platform
 import shlex
@@ -209,6 +208,12 @@ def tmux_runtime_path() -> Path | None:
     return Path(resolved).resolve() if resolved else None
 
 
+def interactive_cli_arguments(agent: str, arguments: list[str]) -> list[str]:
+    if agent == "CodexCli" and "--no-alt-screen" not in arguments:
+        return ["--no-alt-screen", *arguments]
+    return arguments
+
+
 def find_session_transcript(agent: str, session_id: str) -> Path | None:
     root = Path.home() / (".codex/sessions" if agent == "CodexCli" else ".claude/projects")
     if not root.exists():
@@ -286,14 +291,18 @@ def run_tmux_cli() -> int:
     if direct:
         os.execv(cli, [cli, *arguments])
 
+    arguments = interactive_cli_arguments(agent, arguments)
+
     tmux = tmux_runtime_path()
     if tmux is None:
         print("PocketAgents tmux 运行时不可用，请重新运行或重新解压发布包。", file=sys.stderr)
         return 127
 
     workspace = str(Path.cwd().resolve())
-    digest = hashlib.sha256(workspace.encode("utf-8")).hexdigest()[:10]
-    session = f"pocketagents-{'codex' if agent == 'CodexCli' else 'claude'}-{digest}"
+    ensure_workspace_memory_policy(Path(workspace))
+    expected_prefix = f"pocketagents-{'codex' if agent == 'CodexCli' else 'claude'}-"
+    requested_session = os.environ.get("POCKETAGENTS_TMUX_SESSION_NAME", "").strip()
+    session = requested_session if requested_session.startswith(expected_prefix) else f"{expected_prefix}{uuid.uuid4().hex[:10]}"
     child_path = os.environ.get("PATH", "")
     bundled_xclip = tmux.parent.parent.parent / "xclip" / "bin"
     if bundled_xclip.is_dir():
@@ -324,6 +333,8 @@ def run_tmux_cli() -> int:
         f"PATH={child_path}",
         f"POCKETAGENTS_TMUX_SESSION={session}",
     ]
+    if agent == "ClaudeCli":
+        child_environment.append("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
     if original_library_path:
         child_environment.append(f"LD_LIBRARY_PATH={original_library_path}")
     child_command = shlex.join([
@@ -370,6 +381,43 @@ def write_atomic_text(path: Path, content: str) -> None:
     temp_path.replace(path)
 
 
+MEMORY_POLICY_START = "<!-- PocketAgents unified memory: start -->"
+MEMORY_POLICY_END = "<!-- PocketAgents unified memory: end -->"
+MEMORY_POLICY_BLOCK = f'''{MEMORY_POLICY_START}
+## Unified Project Memory
+
+1. At every new conversation start, read permanent `~/.pocketagents/MEMORY.md` plus workspace `MEMORY.md`, `AGENTS.md`, and `CLAUDE.md` before the first substantive response.
+2. After every completed substantive turn, before the final response, automatically save and compact both memory scopes even without an explicit request.
+3. Store cross-project preferences/general conventions in permanent memory; store project decisions, constraints, verified facts, and unfinished work in workspace `MEMORY.md`.
+4. Remove obsolete, resolved, unrelated, incidental, and duplicate details while preserving important memory. Compress before deleting; never remove essentials solely for length.
+5. Keep each memory file normally within about 3,000 Chinese characters or 1,500 English words as a soft limit.
+6. Never save secrets, credentials, raw conversations, transient logs, one-off errors, or guesses. Never use Claude private auto-memory or write memory into `AGENTS.md`, `CLAUDE.md`, or `TASK_MEMORY.md`.
+{MEMORY_POLICY_END}
+'''
+
+
+def ensure_workspace_memory_policy(workspace: Path) -> None:
+    if not workspace.is_dir():
+        return
+    memory = workspace / "MEMORY.md"
+    if not memory.exists():
+        write_atomic_text(memory, "# Project Memory\n")
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        ensure_memory_instruction_file(workspace / name)
+
+
+def ensure_memory_instruction_file(path: Path) -> None:
+    current = path.read_text(encoding="utf-8") if path.exists() else ""
+    start = current.find(MEMORY_POLICY_START)
+    end = current.find(MEMORY_POLICY_END, start) if start >= 0 else -1
+    if start >= 0 and end >= 0:
+        end += len(MEMORY_POLICY_END)
+        updated = current[:start].rstrip() + "\n\n" + MEMORY_POLICY_BLOCK + current[end:].lstrip("\r\n")
+    else:
+        updated = current.rstrip() + ("\n\n" if current.strip() else "") + MEMORY_POLICY_BLOCK
+    write_atomic_text(path, updated.rstrip() + "\n")
+
+
 def ensure_claude_handoff_permission(settings_path: Path, rule: str) -> None:
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -394,6 +442,11 @@ def ensure_claude_handoff_permission(settings_path: Path, rule: str) -> None:
     ]
     allowed.append(rule)
     permissions["allow"] = allowed
+    environment = settings.get("env")
+    if not isinstance(environment, dict):
+        environment = {}
+        settings["env"] = environment
+    environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     write_atomic_text(settings_path, json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -461,12 +514,20 @@ def install_handoff_integrations(home: Path) -> list[str]:
     quoted_home = shlex.quote(str(home.resolve()))
     messages: list[str] = []
 
+    permanent_memory = home / "MEMORY.md"
+    if not permanent_memory.exists():
+        write_atomic_text(permanent_memory, "# Permanent Memory\n")
+
+    ensure_memory_instruction_file(Path.home() / ".codex" / "AGENTS.md")
+    ensure_memory_instruction_file(Path.home() / ".claude" / "CLAUDE.md")
+    messages.append("Codex/Claude 全局统一记忆规则已安装")
+
     if current_platform() != "Windows":
         shell_integration = Path.home() / ".config" / "pocketagents" / "shell-integration.sh"
         write_atomic_text(
             shell_integration,
             f'''# Generated by PocketAgents. Interactive CLIs share a tmux session for Telegram handoff.
-codex() {{ {quoted_launcher} --tmux-cli CodexCli -- "$@"; }}
+codex() {{ {quoted_launcher} --tmux-cli CodexCli -- --no-alt-screen "$@"; }}
 claude() {{ {quoted_launcher} --tmux-cli ClaudeCli -- "$@"; }}
 ''',
         )
@@ -561,11 +622,9 @@ description: 将当前 Codex CLI 会话自动移交到 PocketAgents Telegram；�
     )
     messages.append(f"Codex $handoff Skill 已安装：{codex_skill}")
 
-    memory_instructions = '''Use MEMORY.md in the current workspace as the only canonical long-term project memory.
+    memory_instructions = '''Use permanent cross-project memory at ~/.pocketagents/MEMORY.md and project memory at the current workspace MEMORY.md.
 
-When reading memory, always read MEMORY.md, AGENTS.md, and CLAUDE.md regardless of the active agent. Treat MEMORY.md as canonical and the agent-specific files as instruction entry points and migration inputs. If MEMORY.md is absent, also inspect legacy TASK_MEMORY.md.
-
-When saving memory, read MEMORY.md, AGENTS.md, and CLAUDE.md first, then merge only durable user preferences, project conventions, architecture decisions, verified facts, and actionable unfinished work into MEMORY.md. Replace stale facts and deduplicate. Never store secrets, tokens, credentials, transient logs, one-off errors, raw conversation summaries, or unverified guesses. Write only MEMORY.md; do not duplicate memory into AGENTS.md, CLAUDE.md, or TASK_MEMORY.md.
+At every new conversation start, before the first substantive response, read permanent memory plus workspace MEMORY.md, AGENTS.md, and CLAUDE.md. After every completed substantive turn, before the final response, automatically save and compact both scopes even without an explicit request. Store cross-project preferences/general conventions permanently and project decisions/constraints/verified facts/unfinished work in workspace MEMORY.md. Remove obsolete, resolved, unrelated, incidental, and duplicate details while preserving important memory. Keep each file normally within about 3,000 Chinese characters or 1,500 English words as a soft limit; compress before deleting and never remove essentials solely for length. Never save secrets, credentials, raw conversations, transient logs, one-off errors, or guesses. Never use Claude private auto-memory or write memory into AGENTS.md, CLAUDE.md, or TASK_MEMORY.md.
 '''
     codex_memory_skill = Path.home() / ".codex" / "skills" / "project-memory" / "SKILL.md"
     write_atomic_text(
@@ -578,6 +637,18 @@ description: Read, consolidate, or save durable project memory in MEMORY.md; use
 {memory_instructions}''',
     )
     messages.append(f"Codex $project-memory Skill 已安装：{codex_memory_skill}")
+
+    claude_memory_skill = Path.home() / ".claude" / "skills" / "project-memory" / "SKILL.md"
+    write_atomic_text(
+        claude_memory_skill,
+        f'''---
+name: project-memory
+description: Read, consolidate, or save durable project memory in MEMORY.md; use when the user asks to read memory, remember decisions, save progress, resume prior work, or standardize agent memory.
+---
+
+{memory_instructions}''',
+    )
+    messages.append(f"Claude project-memory Skill 已安装：{claude_memory_skill}")
 
     claude_memory_command = Path.home() / ".claude" / "commands" / "project-memory.md"
     write_atomic_text(
@@ -717,6 +788,9 @@ def run_self_test() -> int:
         check(profiles[1].get("agent") == "ClaudeCli", "second default profile should be ClaudeCli")
         check(profile_template("CodexCli").get("cliPath") == "codex", "Codex template should use codex CLI")
         check(profile_template("ClaudeCli").get("cliPath") == "claude", "Claude template should use claude CLI")
+        check(interactive_cli_arguments("CodexCli", ["resume"]) == ["--no-alt-screen", "resume"], "Codex tmux CLI should preserve terminal scrollback")
+        check(interactive_cli_arguments("CodexCli", ["--no-alt-screen"]).count("--no-alt-screen") == 1, "Codex inline flag should not be duplicated")
+        check(interactive_cli_arguments("ClaudeCli", []) == [], "Claude tmux CLI arguments should remain unchanged")
         check(resolve_icon_path() is not None, "Qt icon should resolve from source or package assets")
         check(NoWheelComboBox.wheelEvent is not QComboBox.wheelEvent, "combo boxes should ignore wheel changes")
         check(NoWheelSpinBox.wheelEvent is not QSpinBox.wheelEvent, "spin boxes should ignore wheel changes")
