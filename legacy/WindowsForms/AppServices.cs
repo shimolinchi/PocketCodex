@@ -10,6 +10,7 @@ public sealed class AppServices : IDisposable
         StateStore = new StateStore(Paths.StatePath);
         Startup = new StartupManager("PocketAgents");
         CcSwitch = new CcSwitchService();
+        CcSwitchRestarter = new CcSwitchDesktopRestarter();
         Bot = new TelegramBotService(ConfigStore, StateStore, Log);
     }
 
@@ -24,6 +25,8 @@ public sealed class AppServices : IDisposable
     public StartupManager Startup { get; }
 
     public CcSwitchService CcSwitch { get; }
+
+    public CcSwitchDesktopRestarter CcSwitchRestarter { get; }
 
     public TelegramBotService Bot { get; }
 

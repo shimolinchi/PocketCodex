@@ -1,30 +1,126 @@
 # PocketAgents
 
-PocketAgents is a Telegram controller for local coding agents.
+PocketAgents 是一个通过 Telegram 控制本机编程 Agent 的跨平台桌面工具。目前支持 Codex CLI 和 Claude Code CLI，并为每个 Agent 使用独立的 Bot、会话和配置。
 
-It has two active hosts:
+项目包含两个正式运行入口：
 
-- `src/Service`: cross-platform/headless service for controlling `codex` CLI and `claude` CLI from separate Telegram bots.
-- `apps/QtDesktop`: cross-platform Qt desktop frontend for editing the service config and starting/stopping the service.
+- `src/Service`：跨平台后台服务，负责 Telegram、Agent CLI、审批、会话和文件传输。
+- `apps/QtDesktop`：Windows 与 Ubuntu 共用的 PySide6/Qt 图形界面。
 
-`legacy/WindowsForms` is the legacy WinForms host kept in the tree for reference. The active desktop UI is Qt.
+`legacy/WindowsForms` 保存旧版 WinForms 实现，仅供参考，不再是当前桌面程序入口。
 
-## CLI Service
+## 主要功能
 
-Build:
+- 为 Codex 和 Claude 分别配置 Telegram Bot，隔离轮询位置、聊天、会话和工作目录。
+- 通过 Telegram 发送任务、切换工作目录、模型、权限策略和 cc-switch 提供商。
+- 将结构化审批事件和常见终端确认提示转换为 Telegram 按钮。
+- 支持 Codex `$handoff` 和 Claude `/handoff`，在手机与同一个桌面终端会话之间双向同步。
+- 支持上传文件、按需发送文件、查看 Git diff 和管理长期项目记忆。
+- 提供 Windows 托盘、开机启动、网络代理、主题和字体设置。
+- 提供 Ubuntu 便携包、桌面快捷方式和 systemd 服务示例。
 
-```bash
-dotnet build PocketAgents.slnx -c Release
-dotnet build src/Service/Service.csproj -c Release
+## 环境要求
+
+- .NET SDK 8 或更高版本。
+- Python 3。
+- PySide6：`python -m pip install -r apps/QtDesktop/requirements.txt`。
+- 至少安装一个可用的 Agent CLI：`codex` 或 `claude`。
+
+Windows 发布目录会内置对应架构的 .NET 运行时。当前 Qt 便携目录仍需要目标电脑安装 Python 3 和 PySide6。
+
+## Windows 快速开始
+
+安装 PySide6：
+
+```powershell
+python -m pip install -r apps\QtDesktop\requirements.txt
 ```
 
-Initialize config:
+从源码启动图形界面：
 
-```bash
-dotnet run --project src/Service/Service.csproj -- --init-config --home ~/.pocketagents
+```powershell
+.\apps\QtDesktop\run.ps1
 ```
 
-Edit `~/.pocketagents/data/config.json` and enable the bot profiles you need. A typical setup uses two different Telegram bots, one for Codex CLI and one for Claude Code CLI, with the same Telegram user ID:
+完成构建、测试和发布：
+
+```powershell
+.\build.ps1
+```
+
+发布结果位于：
+
+```text
+dist\service
+dist\QtDesktop
+dist\QtDesktop.ps1
+dist\QtDesktop.cmd
+```
+
+创建桌面快捷方式并运行：
+
+```powershell
+.\install.ps1 -DesktopShortcut -Run
+```
+
+需要在安装前重新构建时使用：
+
+```powershell
+.\install.ps1 -Build -DesktopShortcut -Run
+```
+
+## Ubuntu 快速开始
+
+安装 PySide6 后直接启动：
+
+```bash
+python3 -m pip install -r apps/QtDesktop/requirements.txt
+./apps/QtDesktop/run.sh
+```
+
+构建、测试并生成 Ubuntu x86_64 便携版本：
+
+```bash
+python3 -m pip install pyinstaller
+./build.sh
+./dist/PocketAgents-linux-x64/PocketAgents
+```
+
+构建脚本还会生成：
+
+```text
+dist/PocketAgents-linux-x64.tar.gz
+```
+
+将整个 `PocketAgents-linux-x64` 目录复制到兼容的 Ubuntu x86_64 电脑即可运行。目标电脑仍需安装所选的 Codex 或 Claude CLI，以及正常的 Ubuntu 桌面系统库。
+
+创建桌面快捷方式或直接运行：
+
+```bash
+./install.sh --desktop-shortcut
+./install.sh --run
+```
+
+## 首次配置
+
+首次打开图形界面时不会自动启动服务。至少完成一个 Bot 配置后，再使用左下角运行开关启动服务。
+
+每个启用的 Bot 配置需要：
+
+1. Telegram Bot Token。
+2. 数字格式的 Telegram 用户 ID。
+3. 已存在的工作目录。
+4. 可执行的 `codex` 或 `claude` 命令。
+
+推荐为 Codex 和 Claude 使用两个不同的 Telegram Bot。两者可以使用同一个 Telegram 用户 ID，但 Token、会话和轮询状态必须保持独立。
+
+后台服务的配置默认位于：
+
+```text
+~/.pocketagents/data/config.json
+```
+
+典型配置：
 
 ```json
 {
@@ -44,7 +140,7 @@ Edit `~/.pocketagents/data/config.json` and enable the bot profiles you need. A 
     },
     {
       "id": "claude",
-      "displayName": "Claude Code",
+      "displayName": "Claude Code CLI",
       "enabled": true,
       "agent": "ClaudeCli",
       "botToken": "123456:claude-bot-token",
@@ -56,127 +152,68 @@ Edit `~/.pocketagents/data/config.json` and enable the bot profiles you need. A 
 }
 ```
 
-Run:
+请勿将真实 Token 提交到 Git。
 
-```bash
-dotnet run --project src/Service/Service.csproj -- --home ~/.pocketagents
-```
+## Telegram 命令
 
-Each profile maintains independent Telegram polling offset and independent `profileId + chatId` CLI session binding. Uploaded files are saved under `.pocketagents-inbox` inside that profile's workspace.
+- `/help`：显示 PocketAgents 与当前 Agent 支持的命令。
+- `/status`：查看 CLI、工作目录、模型、权限和会话状态。
+- `/workspace`：使用按钮浏览并切换工作目录。
+- `/terminal`：查看、切换、新建或删除桌面终端。
+- `/cc`：使用按钮切换当前 Agent 的 cc-switch 提供商。
+- `/model`：查询并切换当前模型。
+- `/permissions`：切换 Codex 审批/沙箱策略或 Claude 权限模式。
+- `/memory`、`/memories`：查看或更新 `AGENTS.md`、`CLAUDE.md` 长期记忆。
+- `/new [消息]`：清除当前绑定，并可立即创建新会话。
+- `/reset`：清除当前 Telegram 聊天的会话绑定。
+- `/diff`：发送当前工作目录相对 `HEAD` 的 Git 改动。
+- `/btw <问题>`：创建临时 Codex 分支对话，不替换主会话。
+- `/send <路径>`：发送工作目录中的指定文件。
+- `/cancel_handoff`：停止桌面终端同步，但不结束 Agent。
+- `/hide_menu`：隐藏常用命令键盘。
 
-Codex profiles run `codex --ask-for-approval <policy> exec --json`. New Codex sessions pass `-C <workspace>` and `--sandbox`; resumed sessions run `codex --ask-for-approval <policy> exec resume --json <session> <prompt>`.
+## 审批与交互
 
-Claude profiles run `claude -p --output-format stream-json --verbose`. Resumed Claude sessions pass `--resume <session>`, and approval policy is mapped to Claude Code `--permission-mode`. Claude-specific values such as `manual`, `plan`, `dontAsk`, `auto`, `acceptEdits`, and `bypassPermissions` can be used for Claude profiles; Codex profiles map unsupported Claude-style values back to the nearest supported `--ask-for-approval` value.
-
-When Codex or Claude Code emits an interaction event for a plan choice, command approval, permission prompt, or generic selection, PocketAgents sends Telegram inline buttons. The selected button value is written back to the CLI process stdin so the run can continue.
-
-Structured JSONL events are preferred because they preserve exact labels and values. Supported interaction event shape:
+PocketAgents 优先处理 Agent 输出的结构化 JSONL 交互事件。例如：
 
 ```json
 {"type":"interaction","text":"Allow command execution?","choices":[{"label":"Approve","value":"approve"},{"label":"Deny","value":"deny"}]}
 ```
 
-`type` may also contain `approval`, `permission`, `choice`, `select`, `confirm`, or `plan`. `choices`, `options`, and `actions` arrays are accepted.
+审批、权限、选择和计划事件会显示为 Telegram 行内按钮，用户的选择会写回对应 CLI 的标准输入。
 
-For CLIs that print plain prompts instead of JSONL events, PocketAgents also has a best-effort fallback. It scans both stdout and stderr, can turn prompts such as `Approve command execution? [y/N]` into approve/deny buttons, and can turn simple numbered menus into Telegram buttons whose values are written back as `y`/`n` or the selected number.
+对于没有结构化事件的 CLI，服务还会尽力识别 `[y/N]`、命令确认和连续编号菜单。纯文本识别属于兼容性后备方案，准确性取决于 CLI 实际输出格式。
 
-### CLI Commands
+## 桌面终端同步
 
-- `/help` shows PocketAgents commands plus an agent-specific selection of common official Codex or Claude Code commands.
-- `/status` shows CLI, workspace, model, approval mode, and session state.
-- `/workspace` browses directories with inline buttons; use the parent and confirm buttons to select the workspace.
-- `/cc` selects the current agent's cc-switch provider with inline buttons.
-- `/model` queries the Codex CLI model catalog for Codex profiles; Claude profiles use the current cc-switch provider's role/name/request-model mappings.
-- `/permissions` selects the Codex approval/sandbox policy or Claude permission mode with inline buttons.
-- `/memory` and `/memories` open read/save buttons for `CLAUDE.md` or `AGENTS.md`; saving asks the active agent to update durable context.
-- `/diff` sends the current workspace's tracked Git changes relative to `HEAD`.
-- `/btw <question>` runs a Codex side conversation in an ephemeral fork without replacing the main Telegram session binding.
+PocketAgents 会安装 Codex 的 `$handoff` 技能以及 Claude 的 `/handoff` 命令。执行后，Telegram 会与当前准确的 tmux 终端、工作目录和 Agent 会话绑定。
 
-### Desktop Handoff
+同步期间：
 
-PocketAgents installs a user-level `/handoff` command for Claude Code and a `$handoff` user skill plus local handoff plugin for Codex CLI when the GUI starts. Current Codex CLI releases reject third-party `/...` slash commands before plugins or skills can handle them, so `$handoff` is the automatically installed Codex equivalent. The generated commands call the current portable launcher, so no separate script or PATH setup is required.
+- Telegram 输入会发送到同一个桌面 CLI，而不是另起一个会话。
+- 桌面端用户消息、阶段回复和最终回复会同步到 Telegram。
+- Agent 工作时 Telegram 会持续显示输入状态。
+- 审批和菜单会转换为 Telegram 按钮。
+- `/cancel_handoff` 只停止同步，不会终止桌面 CLI。
 
-PocketAgents automatically installs interactive shell functions for `codex` and `claude`. They keep the familiar commands but run interactive TUI sessions inside the portable bundled tmux runtime; non-interactive commands such as `codex exec`, `codex app-server`, and `claude -p` continue to call the real CLI directly. Open a new shell after the first PocketAgents launch so the integration is loaded.
+首次安装终端集成后，需要打开新终端；已在运行的旧 CLI 通常需要退出并重新启动一次。
 
-Running `/handoff` in Claude or `$handoff` in Codex activates a persistent bridge to that exact tmux pane. Telegram prompts are pasted into the same live CLI, while new desktop user and assistant transcript events are mirrored back to Telegram. The bot uses the most recently authorized chat when available, otherwise it sends directly to the Telegram ID configured for that profile. `/cancel_handoff` stops synchronization without terminating the desktop CLI. A CLI that was started before the shell integration loaded must be exited and started once more before it can use the shared handoff. No prior bot message or Telegram confirmation command is required; the PocketAgents service switch must be on and the corresponding profile must be enabled with a bot token and numeric Telegram ID.
-- `/new [message]` clears the binding and optionally starts a new CLI session with the message.
-- `/reset` clears the current chat session binding.
-- `/send <path>` sends a file from the profile workspace.
-- `/hide_menu` removes the common command keyboard.
+## 后台服务
 
-The compact Telegram keyboard uses short Chinese descriptions for status, workspace, cc-switch, model, permissions, and memory. Workspace, model, provider, and permission selections are persisted to the active profile. The GUI watches the config file and reloads changes made by the running service.
-
-Claude plan and technical-choice prompts support both structured `AskUserQuestion` events and numbered plain-text menus. Up to eight choices become Telegram inline buttons. A three-option Claude question receives a fourth `Chat with Claude` button, and the selected value is written back to the waiting CLI process.
-
-Command references used for the agent-specific help text:
-
-- Claude Code: <https://code.claude.com/docs/zh-CN/commands>
-- Codex: <https://learn.chatgpt.com/docs/developer-commands?surface=cli>
-
-## Qt GUI
-
-The desktop GUI uses PySide6/Qt Widgets on Ubuntu and Windows. It keeps the previous PocketAgents layout: left navigation, top enable switch, pages for 常规 / Telegram / 系统 / 外观 / 日志, and compact card-style settings.
-
-It manages the same service config:
-
-```text
-~/.pocketagents/data/config.json
-```
-
-Install PySide6 if it is not already available:
+不使用图形界面时，可以直接运行服务：
 
 ```bash
-python3 -m pip install -r apps/QtDesktop/requirements.txt
+dotnet run --project src/Service/Service.csproj -- --init-config --home ~/.pocketagents
+dotnet run --project src/Service/Service.csproj -- --home ~/.pocketagents
 ```
 
-Run from the repository root:
-
-```bash
-./apps/QtDesktop/run.sh
-```
-
-Build, test, and create the portable Ubuntu x86_64 release:
-
-```bash
-python3 -m pip install pyinstaller
-./build.sh
-./dist/PocketAgents-linux-x64/PocketAgents
-```
-
-The release is also archived as `dist/PocketAgents-linux-x64.tar.gz`. Copy or extract the whole `PocketAgents-linux-x64` directory on another compatible Ubuntu x86_64 desktop and run `./PocketAgents`. The package contains its Python/PySide6 and .NET runtimes; the target host still needs the selected `codex` or `claude` CLI and the normal Ubuntu desktop system libraries.
-
-Create a user desktop entry or launch the Qt GUI directly:
-
-```bash
-./install.sh --desktop-shortcut
-./install.sh --run
-```
-
-On Windows, run from PowerShell or cmd:
-
-```powershell
-.\apps\QtDesktop\run.ps1
-```
-
-```bat
-apps\QtDesktop\run.cmd
-```
-
-On first launch, the Qt window opens without starting the service. Enable and complete at least one bot profile, save the configuration, and then use the Run button. The Run controls stay disabled until each enabled profile has a bot token, numeric Telegram user ID, existing workspace, and available CLI.
-
-The desktop UI uses red/green switch controls, supports adding and deleting bot profiles, and applies the selected theme to combo-box popups. The Appearance page stores the UI font family, size, and weight. Mouse-wheel changes are disabled for combo boxes and numeric settings to prevent accidental edits.
-
-The Qt window can initialize config, edit Codex/Claude bot profiles, set proxy values, configure Telegram API endpoints, configure CLI paths and approval behavior, set startup behavior, and start or stop the service process while showing service logs. On desktops with a system tray, it also exposes the previous tray controls: status, start/stop, show window, and exit; minimizing hides the window to the tray.
-
-## systemd
-
-Sample unit:
+Ubuntu systemd 示例位于：
 
 ```text
 src/Service/systemd/pocketagents.service
 ```
 
-Publish an executable to `/opt/pocketagents`, place config under `/etc/pocketagents`, then install the unit:
+安装示例：
 
 ```bash
 sudo cp src/Service/systemd/pocketagents.service /etc/systemd/system/pocketagents.service
@@ -184,65 +221,71 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now pocketagents
 ```
 
-## Windows
+## 网络代理
 
-Build/check the Windows-compatible Qt host from PowerShell:
+可以在图形界面中分别配置 HTTP 和 HTTPS 代理。例如：
+
+```text
+http://127.0.0.1:7890
+```
+
+Windows PowerShell 临时代理示例：
+
+```powershell
+$Env:http_proxy="http://127.0.0.1:7890"
+$Env:https_proxy="http://127.0.0.1:7890"
+```
+
+## 开发与验证
+
+跨平台核心测试：
+
+```bash
+dotnet build PocketAgents.slnx -c Release
+dotnet run --project tests/Core.Tests/Core.Tests.csproj
+python3 apps/QtDesktop/app.py --self-test
+```
+
+Windows 完整检查：
 
 ```powershell
 .\build.ps1
 ```
 
-This publishes the service for `win-x64` under `dist\service`, copies the Qt frontend under `dist\QtDesktop`, and creates `dist\QtDesktop.ps1` / `dist\QtDesktop.cmd`. The Qt launcher uses the published service when it is present, and falls back to `dotnet run --project src\Service\Service.csproj` in a source checkout. The build script also copies `dist` to a temporary directory, verifies that the copied package starts the published service, and renders all five Qt pages. Use `.\build.ps1 -Runtime <rid>` to target another .NET runtime identifier.
-
-Create a desktop shortcut or run directly:
-
-```powershell
-.\install.ps1 -DesktopShortcut
-.\install.ps1 -Run
-```
-
-`install.ps1` does not build unless `-Build` is passed. Running a published package still requires Python 3 with PySide6 for the Qt frontend and a .NET 8+ runtime for the service.
-
-The Windows GUI uses the same Qt frontend and the same service backend as Ubuntu. Configure two profiles with separate Telegram bot tokens:
-
-- `agent: CodexCli`, `cliPath: codex`
-- `agent: ClaudeCli`, `cliPath: claude`
-
-## Development
-
-Useful checks:
+Ubuntu 完整检查：
 
 ```bash
 ./build.sh
-dotnet build PocketAgents.slnx -c Release
-dotnet build src/Core/Core.csproj -c Release
-dotnet run --project tests/Core.Tests/Core.Tests.csproj
-dotnet build src/Service/Service.csproj -c Release
-python3 -m py_compile apps/QtDesktop/app.py
-python3 apps/QtDesktop/app.py --self-test
+```
+
+Qt 无界面烟雾测试：
+
+```bash
 QT_QPA_PLATFORM=offscreen ./apps/QtDesktop/run.sh --smoke-test
-QT_QPA_PLATFORM=offscreen ./apps/QtDesktop/run.sh --screenshot-all /tmp/pocketagents-qt-pages
 QT_QPA_PLATFORM=offscreen python3 apps/QtDesktop/app.py --service-smoke /tmp/pocketagents-qt-service-smoke
 ```
 
-The Core test suite includes a local fake Telegram API and fake Codex/Claude CLIs. It verifies that two bot tokens route independently to the Codex and Claude backends without requiring real Telegram credentials. It also verifies that JSONL interaction events and plain CLI prompts become Telegram inline buttons and that button selections are written back to CLI stdin. The Qt self-test verifies default Codex/Claude profiles and service command resolution for Linux apphost, dll fallback, and Windows `.exe` mode. The Qt smoke checks verify that the GUI starts offscreen, renders all five pages, and can start the service and receive service logs on Ubuntu without opening a real display. `build.sh` also verifies the systemd unit, checks the Windows launcher/installer shape, copies `dist` to a temporary directory, and verifies that the copied package starts the published service and renders all five Qt pages rather than depending on the source checkout.
-
-To verify the currently installed real CLIs through the same local fake Telegram API, set:
+需要调用真实 CLI 的可选测试：
 
 ```bash
 POCKETAGENTS_REAL_CLI_TEST=1 dotnet run --project tests/Core.Tests/Core.Tests.csproj
 ```
 
-On Windows:
+## 项目结构
 
-```powershell
-.\build.ps1
+```text
+apps/QtDesktop/              Windows/Ubuntu 共用 Qt 图形界面
+src/Core/                    Telegram、Agent、会话和文件处理核心
+src/Service/                 跨平台后台服务
+tests/Core.Tests/            Core 集成与回归测试
+integrations/                Codex/Claude 命令、技能和记忆集成
+legacy/WindowsForms/         旧版 WinForms，仅作参考
+build.ps1 / install.ps1      Windows 构建与安装
+build.sh / install.sh        Ubuntu 构建与安装
 ```
 
-From Ubuntu, the Qt service command resolver can also be checked in Windows mode by pointing it at a temporary Windows publish directory:
+## 本地数据与安全
 
-```bash
-POCKETAGENTS_PLATFORM_OVERRIDE=Windows \
-POCKETAGENTS_DIST_SERVICE_DIR=/tmp/pocketagents-service-win-x64-audit \
-python3 apps/QtDesktop/app.py --print-service-command /tmp/pocketagents-home
-```
+本地配置、日志、发布目录和上传收件箱已由 `.gitignore` 忽略。PocketAgents 只允许配置的 Telegram 用户操作 Bot，并按 Bot 配置隔离会话状态。
+
+发送文件时仍应确认路径属于预期工作目录，避免通过聊天泄露凭据、私钥、Token 或其他敏感文件。

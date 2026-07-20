@@ -76,4 +76,6 @@ public sealed class FileConfig
 public sealed class AppearanceConfig
 {
     public string Theme { get; set; } = "Clash Dark";
+
+    public float FontSize { get; set; } = 9F;
 }

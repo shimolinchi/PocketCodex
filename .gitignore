@@ -4,6 +4,8 @@ logs/
 dist/
 .pocketagents-inbox/
 **/.pocketagents-inbox/
+.pocketcodex-inbox/
+**/.pocketcodex-inbox/
 
 # .NET build output
 bin/

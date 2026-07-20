@@ -308,9 +308,8 @@ public abstract class CliAgentBackend : IAgentBackend
 
         if (useCommandShell)
         {
-            psi.ArgumentList.Add("/d");
-            psi.ArgumentList.Add("/c");
-            psi.ArgumentList.Add(BuildWindowsShellCommand(executable, arguments));
+            string command = BuildWindowsShellCommand(executable, arguments);
+            psi.Arguments = $"/d /s /c \"{command}\"";
         }
         else
         {

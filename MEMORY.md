@@ -5,6 +5,7 @@ Last updated: 2026-07-20
 ## Product Direction
 
 - Target is a portable Ubuntu 24 x86_64 release that opens the Qt GUI with one command and can be copied between hosts; an installer comes later. Codex CLI or Claude Code CLI remains a host prerequisite.
+- Windows publishes the `win-x64` service self-contained so the copied service does not depend on a matching system .NET architecture. The Qt frontend still requires Python 3.9+ and PySide6 until a bundled Windows frontend is added.
 - GUI must open before first-run configuration. Run is controlled only by the lower-left switch; invalid configuration is reported after clicking. Preserve the restrained desktop design, full information display, themed selectors, wheel-safe inputs, editable bot profiles, and font settings.
 - Separate Telegram profiles route Codex and Claude independently. Sessions, offsets, handoffs, models, permissions, and terminal lists must never cross Agent/profile/chat/bot-token boundaries. State stores only a token fingerprint; changing a profile token clears that bot's stale offset, chat/session, transcript, and handoff bindings.
 
@@ -32,5 +33,6 @@ Last updated: 2026-07-20
 ## Verification And Constraints
 
 - Main verification: `dotnet run --project tests/Core.Tests/Core.Tests.csproj`, `python3 apps/QtDesktop/app.py --self-test`, skill validation, and `./build.sh`. Portable output is `dist/PocketAgents-linux-x64.tar.gz`.
+- On 2026-07-21, Windows verification passed all 36 Core tests, Qt self-test, self-contained `win-x64` publish, copied-package service smoke, five-page rendering, and packaged GUI smoke. Windows PowerShell launchers validate real Python instead of accepting Microsoft Store aliases; .NET 8 builds projects directly because `.slnx` requires a newer SDK.
 - Tests cover routing, profile isolation, handoff, generic TUI choices, live Claude permission switching, terminal Agent filtering/single-column layout/new sessions, memory policy idempotence, Windows shims, and packaging checks.
 - Do not claim overall 100% completion until the Windows GUI/service is launched on a real Windows host or the user accepts static/publish-only Windows verification.

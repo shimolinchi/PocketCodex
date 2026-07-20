@@ -12,15 +12,17 @@ public sealed class MainForm : Form
     private readonly TextBox _workspaceTextBox = new();
     private readonly ToggleSwitch _enabledToggle = new();
     private readonly ToggleSwitch _startupToggle = new();
-    private readonly Label _statusLabel = ValueLabel();
-    private readonly Label _runtimeLabel = ValueLabel();
     private readonly Label _providerLabel = ValueLabel();
     private readonly Label _proxyLabel = ValueLabel();
     private readonly Label _sidebarRunStatusLabel = new SidebarTextLabel();
     private readonly Label _pageTitle = new();
     private readonly TextBox _logTextBox = new();
-    private readonly RoundedButton _saveButton = new();
+    private readonly RoundedButton _providerEditButton = new();
+    private readonly RoundedButton _proxyDetectButton = new();
+    private readonly RoundedButton _proxyEditButton = new();
     private readonly RoundedButton _browseWorkspaceButton = new();
+    private readonly TrackBar _fontSizeTrackBar = new();
+    private readonly Label _fontSizeLabel = ValueLabel();
     private readonly Panel _contentHost = new();
     private readonly Panel _sidebar = new();
     private readonly List<NavButton> _navButtons = [];
@@ -31,6 +33,9 @@ public sealed class MainForm : Form
     private readonly ToolStripMenuItem _trayStatusItem = new("未在运行");
     private ThemePalette _theme = ThemePalettes.Default;
     private string _activePage = "overview";
+    private string _logLevelFilter = "INFO";
+    private bool _syncingControls;
+    private bool _suppressAutoSave;
     private bool _exitRequested;
 
     public MainForm(AppServices services)
@@ -41,7 +46,10 @@ public sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(620, 420);
         Size = new Size(680, 460);
-        Font = new Font("Microsoft YaHei UI", 9F);
+        AppConfig initialConfig = _services.ConfigStore.Snapshot();
+        float initialFontSize = ClampFontSize(initialConfig.Appearance.FontSize);
+        _theme = ThemePalettes.Find(initialConfig.Appearance.Theme);
+        Font = new Font("Microsoft YaHei UI", initialFontSize);
         AutoScaleMode = AutoScaleMode.Dpi;
 
         BuildLayout();
@@ -170,7 +178,6 @@ public sealed class MainForm : Form
         {
             CreateNavButton("overview", "常规"),
             CreateNavButton("telegram", "Telegram"),
-            CreateNavButton("system", "系统"),
             CreateNavButton("appearance", "外观"),
             CreateNavButton("logs", "日志")
         };
@@ -278,7 +285,6 @@ public sealed class MainForm : Form
         Control page = pageKey switch
         {
             "telegram" => BuildTelegramPage(),
-            "system" => BuildSystemPage(),
             "appearance" => BuildAppearancePage(),
             "logs" => BuildLogsPage(),
             _ => BuildOverviewPage()
@@ -287,75 +293,47 @@ public sealed class MainForm : Form
         _pageTitle.Text = pageKey switch
         {
             "telegram" => "Telegram",
-            "system" => "系统",
             "appearance" => "外观",
             "logs" => "请求日志",
             _ => "常规"
         };
 
         _contentHost.Controls.Add(page);
+        float fontSize = ClampFontSize(_fontSizeTrackBar.Value == 0 ? Font.Size : _fontSizeTrackBar.Value);
+        ApplyFontSizeRecursive(this, fontSize);
+        _logTextBox.Font = new Font("Consolas", fontSize);
         ApplyTheme();
     }
 
     private Control BuildOverviewPage()
     {
         var page = CreateScrollablePage();
-        var grid = CreateContentGrid(118, 64, 64, 64);
+        var grid = CreateContentGrid(74, 82, 82, 64);
         page.Controls.Add(grid);
-
-        var hero = CreateCard();
-        var heroGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3, Margin = Padding.Empty };
-        heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
-        heroGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-        heroGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        heroGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        heroGrid.Controls.Add(Label("PocketAgents", ContentAlignment.MiddleLeft, bold: true, size: 14F), 0, 0);
-        heroGrid.Controls.Add(_statusLabel, 0, 1);
-        heroGrid.Controls.Add(Label("Telegram -> PocketAgents -> Codex Desktop", ContentAlignment.MiddleLeft), 0, 2);
-        ConfigureButton(_saveButton, "保存并应用", 118);
-        heroGrid.Controls.Add(_saveButton, 1, 1);
-        hero.Controls.Add(heroGrid);
-        grid.Controls.Add(hero, 0, 0);
-
-        grid.Controls.Add(CreateMetricCard("运行状态", _runtimeLabel), 0, 1);
-        grid.Controls.Add(CreateMetricCard("当前代理", _providerLabel), 0, 2);
-        grid.Controls.Add(CreateMetricCard("网络代理", _proxyLabel), 0, 3);
+        grid.Controls.Add(CreateMetricCard("cc-switch 提供商", _providerLabel, _providerEditButton, "修改"), 0, 0);
+        grid.Controls.Add(CreateProxyCard(), 0, 1);
+        grid.Controls.Add(CreateFieldCard("工作目录", "允许 Telegram 发送文件的根目录", _workspaceTextBox, _browseWorkspaceButton, "浏览"), 0, 2);
+        grid.Controls.Add(CreateToggleCard("开机自启动", "登录 Windows 后自动启动 PocketAgents", _startupToggle), 0, 3);
         return page;
     }
 
     private Control BuildTelegramPage()
     {
         var page = CreateScrollablePage();
-        var grid = CreateContentGrid(82, 82, 64);
+        var grid = CreateContentGrid(82, 82);
         page.Controls.Add(grid);
         grid.Controls.Add(CreateFieldCard("Bot Token", "Telegram bot 的访问令牌", _botTokenTextBox, usePassword: true), 0, 0);
         grid.Controls.Add(CreateFieldCard("用户 ID", "只允许这个 Telegram 用户控制本机", _allowedUserTextBox), 0, 1);
-        grid.Controls.Add(CreateMetricCard("开关状态", _statusLabel), 0, 2);
-        return page;
-    }
-
-    private Control BuildSystemPage()
-    {
-        var page = CreateScrollablePage();
-        var grid = CreateContentGrid(82, 82, 64);
-        page.Controls.Add(grid);
-        grid.Controls.Add(CreateFieldCard("网络代理", "例如 http://127.0.0.1:7890", _proxyTextBox), 0, 0);
-        grid.Controls.Add(CreateFieldCard("工作目录", "允许 Telegram 发送文件的根目录", _workspaceTextBox, _browseWorkspaceButton, "浏览"), 0, 1);
-        grid.Controls.Add(CreateToggleCard("开机自启动", "登录 Windows 后自动启动 PocketAgents", _startupToggle), 0, 2);
         return page;
     }
 
     private Control BuildAppearancePage()
     {
         var page = CreateScrollablePage();
-        var grid = CreateContentGrid(108, 82);
+        var grid = CreateContentGrid(108, 74);
         page.Controls.Add(grid);
         grid.Controls.Add(CreateThemeCard(), 0, 0);
-
-        var preview = CreateCard();
-        preview.Controls.Add(Label("深色侧栏、青色强调、紧凑字号、圆角面板；切换主题后所有块会一起变色。", ContentAlignment.MiddleLeft));
-        grid.Controls.Add(preview, 0, 1);
+        grid.Controls.Add(CreateFontSizeCard(), 0, 1);
         return page;
     }
 
@@ -391,6 +369,17 @@ public sealed class MainForm : Form
         var infoButton = CreateSmallButton("信息", 58);
         var debugButton = CreateSmallButton("调试", 58);
         var clearButton = CreateSmallButton("清空", 70);
+        infoButton.Click += (_, _) =>
+        {
+            _logLevelFilter = "INFO";
+            RenderLogEntries();
+        };
+        debugButton.Click += (_, _) =>
+        {
+            _logLevelFilter = "DEBUG";
+            WriteDebugSnapshot();
+            RenderLogEntries();
+        };
         clearButton.Click += (_, _) => _logTextBox.Clear();
         header.Controls.Add(infoButton);
         header.Controls.Add(debugButton);
@@ -409,6 +398,7 @@ public sealed class MainForm : Form
         logHost.Controls.Add(_logTextBox);
         page.Controls.Add(header, 0, 0);
         page.Controls.Add(logHost, 0, 1);
+        RenderLogEntries();
         return page;
     }
 
@@ -454,17 +444,47 @@ public sealed class MainForm : Form
         };
     }
 
-    private Control CreateMetricCard(string title, Label valueLabel)
+    private Control CreateMetricCard(string title, Label valueLabel, Button? button = null, string? buttonText = null)
     {
         var card = CreateCard();
-        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, button is null ? 0 : 76));
         grid.Controls.Add(Label(title, ContentAlignment.MiddleLeft, bold: true), 0, 0);
         valueLabel.Dock = DockStyle.Fill;
         valueLabel.TextAlign = ContentAlignment.MiddleLeft;
         valueLabel.AutoEllipsis = true;
         grid.Controls.Add(valueLabel, 1, 0);
+        if (button is not null)
+        {
+            ConfigureButton(button, buttonText ?? button.Text, 68);
+            grid.Controls.Add(button, 2, 0);
+        }
+
+        card.Controls.Add(grid);
+        return card;
+    }
+
+    private Control CreateProxyCard()
+    {
+        var card = CreateCard();
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, Margin = Padding.Empty };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        grid.Controls.Add(Label("网络代理", ContentAlignment.MiddleLeft, bold: true), 0, 0);
+
+        _proxyTextBox.Dock = DockStyle.Fill;
+        _proxyTextBox.BorderStyle = BorderStyle.FixedSingle;
+        _proxyTextBox.Margin = new Padding(0, 12, 8, 10);
+        grid.Controls.Add(_proxyTextBox, 1, 0);
+        ConfigureButton(_proxyDetectButton, "自动检测", 76);
+        ConfigureButton(_proxyEditButton, "手动修改", 76);
+        grid.Controls.Add(_proxyDetectButton, 2, 0);
+        grid.Controls.Add(_proxyEditButton, 3, 0);
         card.Controls.Add(grid);
         return card;
     }
@@ -515,7 +535,6 @@ public sealed class MainForm : Form
         grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         grid.Controls.Add(Label("主题配色", ContentAlignment.MiddleLeft, bold: true), 0, 0);
-        grid.Controls.Add(Label("点击按钮切换整套界面颜色", ContentAlignment.MiddleLeft), 1, 0);
 
         var buttonPanel = new FlowLayoutPanel
         {
@@ -548,6 +567,27 @@ public sealed class MainForm : Form
         grid.Controls.Add(buttonPanel, 1, 1);
         card.Controls.Add(grid);
         UpdateThemeButtons();
+        return card;
+    }
+
+    private Control CreateFontSizeCard()
+    {
+        var card = CreateCard();
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70));
+        grid.Controls.Add(Label("字体大小", ContentAlignment.MiddleLeft, bold: true), 0, 0);
+
+        _fontSizeTrackBar.Dock = DockStyle.Fill;
+        ConfigureFontSizeTrackBar();
+        _fontSizeTrackBar.TickStyle = TickStyle.None;
+        _fontSizeTrackBar.Margin = new Padding(0, 12, 10, 0);
+        grid.Controls.Add(_fontSizeTrackBar, 1, 0);
+
+        _fontSizeLabel.TextAlign = ContentAlignment.MiddleRight;
+        grid.Controls.Add(_fontSizeLabel, 2, 0);
+        card.Controls.Add(grid);
         return card;
     }
 
@@ -614,6 +654,10 @@ public sealed class MainForm : Form
             ? ThemePalettes.Default.Name
             : config.Appearance.Theme;
         _theme = ThemePalettes.Find(savedTheme);
+        ConfigureFontSizeTrackBar();
+        int fontSize = (int)Math.Round(ClampFontSize(config.Appearance.FontSize));
+        _fontSizeTrackBar.Value = Math.Clamp(fontSize, _fontSizeTrackBar.Minimum, _fontSizeTrackBar.Maximum);
+        _fontSizeLabel.Text = $"{_fontSizeTrackBar.Value} pt";
     }
 
     private AppConfig ReadConfigFromUi()
@@ -627,19 +671,161 @@ public sealed class MainForm : Form
         config.Proxy.HttpsProxy = proxy;
         config.Files.WorkspaceRoot = _workspaceTextBox.Text.Trim();
         config.Appearance.Theme = _theme.Name;
+        config.Appearance.FontSize = _fontSizeTrackBar.Value == 0 ? Font.Size : _fontSizeTrackBar.Value;
         return config;
     }
 
     private void WireEvents()
     {
-        _saveButton.Click += (_, _) => SaveSettings();
         _enabledToggle.CheckedChanged += (_, _) => SaveSettings();
         _startupToggle.CheckedChanged += (_, _) =>
         {
-            _services.Startup.SetEnabled(_startupToggle.Checked);
-            _services.ConfigStore.Save(ReadConfigFromUi());
+            if (_syncingControls)
+            {
+                return;
+            }
+
+            try
+            {
+                _services.Startup.SetEnabled(_startupToggle.Checked);
+                _services.ConfigStore.Save(ReadConfigFromUi());
+                _services.Log.Info(_startupToggle.Checked ? "Startup enabled." : "Startup disabled.");
+                UpdateStatus();
+            }
+            catch (Exception ex)
+            {
+                _services.Log.Error($"Failed to update startup setting: {ex.Message}");
+                SyncStartupToggle();
+                MessageBox.Show(this, ex.Message, "开机启动设置失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         };
+        _browseWorkspaceButton.MouseDown += (_, _) => _suppressAutoSave = true;
         _browseWorkspaceButton.Click += (_, _) => BrowseWorkspace();
+        _providerEditButton.Click += async (_, _) => await OpenCcSwitchAsync();
+        _proxyDetectButton.Click += (_, _) => DetectProxy();
+        _proxyEditButton.Click += (_, _) =>
+        {
+            _proxyTextBox.ReadOnly = false;
+            _proxyTextBox.Focus();
+            _proxyTextBox.SelectAll();
+        };
+        _proxyTextBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.SuppressKeyPress = true;
+            SaveSettings();
+            SelectNextControl(_proxyTextBox, forward: true, tabStopOnly: true, nested: true, wrap: true);
+        };
+        _fontSizeTrackBar.ValueChanged += (_, _) => SetFontSize(_fontSizeTrackBar.Value);
+
+        _botTokenTextBox.Leave += (_, _) => SaveSettingsIfNotSuppressed();
+        _allowedUserTextBox.Leave += (_, _) => SaveSettingsIfNotSuppressed();
+        _proxyTextBox.Leave += (_, _) => SaveSettingsIfNotSuppressed();
+        _workspaceTextBox.Leave += (_, _) => SaveSettingsIfNotSuppressed();
+    }
+
+    private void SaveSettingsIfNotSuppressed()
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        SaveSettings();
+    }
+
+    private async Task OpenCcSwitchAsync()
+    {
+        try
+        {
+            CcSwitchStartResult result = await _services.CcSwitchRestarter.StartAsync(null, CancellationToken.None);
+            _services.Log.Info(result.Message);
+            UpdateStatus();
+        }
+        catch (Exception ex)
+        {
+            _services.Log.Error($"Failed to open cc-switch: {ex.Message}");
+            MessageBox.Show(this, ex.Message, "打开 cc-switch 失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void DetectProxy()
+    {
+        string proxy = Environment.GetEnvironmentVariable("http_proxy")
+            ?? Environment.GetEnvironmentVariable("HTTP_PROXY")
+            ?? Environment.GetEnvironmentVariable("https_proxy")
+            ?? Environment.GetEnvironmentVariable("HTTPS_PROXY")
+            ?? "http://127.0.0.1:7890";
+        _proxyTextBox.Text = proxy;
+        SaveSettings();
+    }
+
+    private void SetFontSize(int fontSize)
+    {
+        float size = ClampFontSize(fontSize);
+        _fontSizeLabel.Text = $"{size:0} pt";
+        ApplyFontSizeRecursive(this, size);
+        _logTextBox.Font = new Font("Consolas", size);
+        _services.ConfigStore.Save(ReadConfigFromUi());
+    }
+
+    private static float ClampFontSize(float fontSize)
+    {
+        if (fontSize <= 0)
+        {
+            return 9F;
+        }
+
+        return Math.Clamp(fontSize, 8F, 12F);
+    }
+
+    private void ConfigureFontSizeTrackBar()
+    {
+        _fontSizeTrackBar.Minimum = 8;
+        _fontSizeTrackBar.Maximum = 12;
+        _fontSizeTrackBar.SmallChange = 1;
+        _fontSizeTrackBar.LargeChange = 1;
+    }
+
+    private void SyncStartupToggle()
+    {
+        _syncingControls = true;
+        try
+        {
+            _startupToggle.Checked = _services.Startup.IsEnabled();
+        }
+        finally
+        {
+            _syncingControls = false;
+        }
+    }
+
+    private static void ApplyFontSizeRecursive(Control control, float size)
+    {
+        if (control is TextBox textBox && textBox.Multiline)
+        {
+            return;
+        }
+
+        float targetSize = control switch
+        {
+            NavButton => size,
+            SidebarTextLabel => Math.Max(8F, size - 0.5F),
+            System.Windows.Forms.Label label when label.Font.Bold => size,
+            System.Windows.Forms.Label => size,
+            Button => size,
+            _ => size
+        };
+        control.Font = new Font(control.Font.FontFamily, targetSize, control.Font.Style);
+
+        foreach (Control child in control.Controls)
+        {
+            ApplyFontSizeRecursive(child, size);
+        }
     }
 
     private void SetTheme(string themeName)
@@ -663,7 +849,6 @@ public sealed class MainForm : Form
         {
             AppConfig config = ReadConfigFromUi();
             _services.ConfigStore.Save(config);
-            _services.Startup.SetEnabled(_startupToggle.Checked);
             _services.Bot.ApplyConfig();
             _services.Log.Info("Settings saved.");
             UpdateStatus();
@@ -677,16 +862,30 @@ public sealed class MainForm : Form
 
     private void BrowseWorkspace()
     {
-        using var dialog = new FolderBrowserDialog
+        try
         {
-            Description = "选择文件发送的工作目录",
-            InitialDirectory = Directory.Exists(_workspaceTextBox.Text) ? _workspaceTextBox.Text : AppContext.BaseDirectory,
-            UseDescriptionForTitle = true
-        };
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = "选择文件发送的工作目录",
+                InitialDirectory = Directory.Exists(_workspaceTextBox.Text) ? _workspaceTextBox.Text : AppContext.BaseDirectory,
+                ShowNewFolderButton = true,
+                AutoUpgradeEnabled = false
+            };
 
-        if (dialog.ShowDialog(this) == DialogResult.OK)
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+            {
+                _workspaceTextBox.Text = dialog.SelectedPath;
+                SaveSettings();
+            }
+        }
+        catch (Exception ex)
         {
-            _workspaceTextBox.Text = dialog.SelectedPath;
+            _services.Log.Error($"Failed to browse workspace: {ex.Message}");
+            MessageBox.Show(this, ex.Message, "选择工作目录失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _suppressAutoSave = false;
         }
     }
 
@@ -694,8 +893,6 @@ public sealed class MainForm : Form
     {
         bool isRunning = _services.Bot.IsRunning;
         string runStatus = isRunning ? "正在运行" : "未在运行";
-        _statusLabel.Text = runStatus;
-        _runtimeLabel.Text = runStatus;
         _sidebarRunStatusLabel.Text = runStatus;
         _sidebarRunStatusLabel.ForeColor = isRunning ? _theme.Success : _theme.Danger;
         _trayStatusItem.Text = runStatus;
@@ -704,7 +901,37 @@ public sealed class MainForm : Form
         _providerLabel.Text = GetCurrentProviderText();
         string proxy = _proxyTextBox.Text.Trim();
         _proxyLabel.Text = string.IsNullOrWhiteSpace(proxy) ? "未设置" : proxy;
+        SyncStartupToggle();
         _sidebarRunStatusLabel.Invalidate();
+    }
+
+    private void RenderLogEntries()
+    {
+        if (_logTextBox.IsDisposed)
+        {
+            return;
+        }
+
+        IEnumerable<LogEntry> entries = _services.Log.Entries;
+        if (_logLevelFilter.Equals("INFO", StringComparison.OrdinalIgnoreCase))
+        {
+            entries = entries.Where(entry => !entry.Level.Equals("DEBUG", StringComparison.OrdinalIgnoreCase));
+        }
+
+        _logTextBox.Clear();
+        foreach (LogEntry entry in entries)
+        {
+            _logTextBox.AppendText($"{entry}{Environment.NewLine}");
+        }
+    }
+
+    private void WriteDebugSnapshot()
+    {
+        _services.Log.Debug($"Executable: {Application.ExecutablePath}");
+        _services.Log.Debug($"Startup command: {_services.Startup.GetRegisteredCommand() ?? "未设置"}");
+        _services.Log.Debug($"Bot running: {_services.Bot.IsRunning}");
+        _services.Log.Debug($"Proxy: {_proxyTextBox.Text.Trim()}");
+        _services.Log.Debug($"Workspace: {_workspaceTextBox.Text.Trim()}");
     }
 
     private string GetCurrentProviderText()
@@ -865,6 +1092,12 @@ public sealed class MainForm : Form
         if (InvokeRequired)
         {
             BeginInvoke(() => OnLogEntryAdded(sender, entry));
+            return;
+        }
+
+        if (_logLevelFilter.Equals("INFO", StringComparison.OrdinalIgnoreCase)
+            && entry.Level.Equals("DEBUG", StringComparison.OrdinalIgnoreCase))
+        {
             return;
         }
 
@@ -1062,14 +1295,14 @@ internal sealed class ToggleSwitch : CheckBox
             | ControlStyles.OptimizedDoubleBuffer
             | ControlStyles.ResizeRedraw,
             true);
-        Width = 48;
-        Height = 28;
+        Width = 42;
+        Height = 24;
         Appearance = Appearance.Button;
         FlatStyle = FlatStyle.Flat;
         FlatAppearance.BorderSize = 0;
         Text = "";
         Cursor = Cursors.Hand;
-        Margin = new Padding(3, 5, 3, 3);
+        Margin = new Padding(3, 4, 3, 3);
     }
 
     public void ApplyTheme(ThemePalette theme)
@@ -1083,15 +1316,15 @@ internal sealed class ToggleSwitch : CheckBox
     {
         e.Graphics.Clear(BackColor);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        Rectangle track = new(5, 7, Width - 10, Height - 14);
+        Rectangle track = new(6, 6, Width - 12, Height - 12);
         using GraphicsPath path = CreateRoundRect(track, track.Height / 2);
-        using var fill = new SolidBrush(Checked ? _theme.Success : _theme.ToggleOff);
+        using var fill = new SolidBrush(_theme.ToggleOff);
         e.Graphics.FillPath(fill, path);
 
-        int knobSize = Math.Max(8, track.Height - 4);
-        int knobX = Checked ? track.Right - knobSize - 2 : track.Left + 2;
-        Rectangle knob = new(knobX, track.Top + 2, knobSize, knobSize);
-        using var knobBrush = new SolidBrush(Color.FromArgb(238, 238, 238));
+        int knobSize = Math.Max(9, track.Height - 2);
+        int knobX = Checked ? track.Right - knobSize - 1 : track.Left + 1;
+        Rectangle knob = new(knobX, track.Top + 1, knobSize, knobSize);
+        using var knobBrush = new SolidBrush(Checked ? _theme.Success : _theme.Danger);
         e.Graphics.FillEllipse(knobBrush, knob);
     }
 

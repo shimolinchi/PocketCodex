@@ -1,6 +1,7 @@
 param(
   [string]$Configuration = "Release",
-  [string]$Runtime = "win-x64"
+  [string]$Runtime = "win-x64",
+  [switch]$SkipTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,22 +31,35 @@ function Get-DotNet {
 $dotnet = Get-DotNet
 
 function Get-Python {
-  $python = Get-Command python -ErrorAction SilentlyContinue
-  if ($python) {
-    return $python.Source
+  $candidates = @()
+  if ($env:POCKETAGENTS_PYTHON) {
+    $candidates += @{ Path = $env:POCKETAGENTS_PYTHON; Args = @() }
   }
 
-  $python3 = Get-Command python3 -ErrorAction SilentlyContinue
-  if ($python3) {
-    return $python3.Source
+  foreach ($name in @("python", "python3")) {
+    $command = Get-Command $name -ErrorAction SilentlyContinue
+    if ($command) {
+      $candidates += @{ Path = $command.Source; Args = @() }
+    }
   }
 
   $py = Get-Command py -ErrorAction SilentlyContinue
   if ($py) {
-    return $py.Source
+    $candidates += @{ Path = $py.Source; Args = @("-3") }
   }
 
-  throw "Python 3 is required to build/check the Qt frontend."
+  foreach ($candidate in $candidates) {
+    try {
+      & $candidate.Path @($candidate.Args + @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)")) 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        return $candidate
+      }
+    }
+    catch {
+    }
+  }
+
+  throw "Python 3.9+ is required to build/check the Qt frontend. Install Python or set POCKETAGENTS_PYTHON to python.exe."
 }
 
 $serviceProject = Join-Path $root "src\Service\Service.csproj"
@@ -58,38 +72,43 @@ $distDir = Join-Path $root "dist"
 $distServiceDir = Join-Path $distDir "service"
 $distQtDir = Join-Path $distDir "QtDesktop"
 
-& $dotnet build $solutionFile -c $Configuration
-
-if ($LASTEXITCODE -ne 0) {
-  throw "dotnet solution build failed with exit code $LASTEXITCODE."
+$sdkVersion = ((& $dotnet --version) | Select-Object -First 1).Trim()
+$sdkMajor = 0
+[void][int]::TryParse(($sdkVersion -split '\.')[0], [ref]$sdkMajor)
+if ($sdkMajor -ge 9) {
+  & $dotnet build $solutionFile -c $Configuration
+  if ($LASTEXITCODE -ne 0) {
+    throw "dotnet solution build failed with exit code $LASTEXITCODE."
+  }
+} else {
+  foreach ($project in @($serviceProject, $testsProject)) {
+    & $dotnet build $project -c $Configuration
+    if ($LASTEXITCODE -ne 0) {
+      throw "dotnet project build failed for '$project' with exit code $LASTEXITCODE."
+    }
+  }
 }
 
-& $dotnet run --project $testsProject
-if ($LASTEXITCODE -ne 0) {
-  throw "Core tests failed with exit code $LASTEXITCODE."
+if (-not $SkipTests) {
+  & $dotnet run --project $testsProject
+  if ($LASTEXITCODE -ne 0) {
+    throw "Core tests failed with exit code $LASTEXITCODE."
+  }
 }
 
 $python = Get-Python
-if ((Split-Path -Leaf $python) -ieq "py.exe" -or (Split-Path -Leaf $python) -ieq "py") {
-  & $python -3 -m py_compile $qtApp
-} else {
-  & $python -m py_compile $qtApp
-}
+& $python.Path @($python.Args + @("-m", "py_compile", $qtApp))
 if ($LASTEXITCODE -ne 0) {
   throw "Qt frontend syntax check failed with exit code $LASTEXITCODE."
 }
 
-if ((Split-Path -Leaf $python) -ieq "py.exe" -or (Split-Path -Leaf $python) -ieq "py") {
-  & $python -3 $qtApp --self-test
-} else {
-  & $python $qtApp --self-test
-}
+& $python.Path @($python.Args + @($qtApp, "--self-test"))
 if ($LASTEXITCODE -ne 0) {
   throw "Qt frontend self-test failed with exit code $LASTEXITCODE."
 }
 
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
-& $dotnet publish $serviceProject -c $Configuration -r $Runtime --self-contained false -o $distServiceDir
+& $dotnet publish $serviceProject -c $Configuration -r $Runtime --self-contained true -o $distServiceDir
 if ($LASTEXITCODE -ne 0) {
   throw "Service publish failed with exit code $LASTEXITCODE."
 }
@@ -116,7 +135,7 @@ if (Test-Path -LiteralPath `$serviceExe) {
 } elseif (Test-Path -LiteralPath `$serviceDll) {
   `$env:POCKETAGENTS_SERVICE_PATH = `$serviceDll
 }
-& (Join-Path `$PSScriptRoot "QtDesktop\run.ps1") @`$AppArgs
+& (Join-Path `$PSScriptRoot "QtDesktop\run.ps1") @AppArgs
 "@
 Set-Content -LiteralPath $distCmd -Encoding ASCII -Value @"
 @echo off

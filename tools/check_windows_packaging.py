@@ -29,7 +29,7 @@ def main() -> int:
     qt_app = read("apps/QtDesktop/app.py")
 
     require(build, '[string]$Runtime = "win-x64"', "build.ps1")
-    require(build, "--self-contained false", "build.ps1")
+    require(build, "--self-contained true", "build.ps1")
     require(build, "-r $Runtime", "build.ps1")
     require(build, "-o $distServiceDir", "build.ps1")
     require(build, 'legacy\\WindowsForms\\Assets\\logo.png', "build.ps1")

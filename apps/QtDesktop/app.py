@@ -880,7 +880,7 @@ def run_self_test() -> int:
             check(Path(program) == windows_exe, "Windows resolver should prefer exe")
             check(args == ["--home", str(home)], "Windows exe args should pass home")
             command = format_command(program, args)
-            check('"/tmp/pocket agents home"' in command, "Windows command formatting should quote paths with spaces")
+            check(f'"{home}"' in command, "Windows command formatting should quote paths with spaces")
 
         print("Qt self-test passed.")
         return 0

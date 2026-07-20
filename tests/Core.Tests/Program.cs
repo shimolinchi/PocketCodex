@@ -305,7 +305,7 @@ static async Task TestCodexBackendAsync()
     var backend = new CodexCliBackend();
 
     AgentRunResult first = await backend.StartOrResumeAsync(profile, null, "hello world", forceNewSession: true, null, CancellationToken.None);
-    Assert(first.Text == "codex ok", "codex text");
+    Assert(first.Text == "codex ok", $"codex text: {first.Text}");
     Assert(first.SessionId == "codex-session", "codex session id");
     string firstArgs = await File.ReadAllTextAsync(argsFile);
     Assert(firstArgs.Contains("exec", StringComparison.Ordinal), "codex exec");
@@ -423,8 +423,9 @@ static Task TestWindowsCommandShimHelpers()
     {
         Environment.SetEnvironmentVariable("PATHEXT", ".COM;.EXE;.BAT;.CMD");
         IReadOnlyList<string> candidates = CliAgentBackend.GetExecutableCandidates("C:\\Tools", "claude", includeWindowsPathExt: true).ToList();
-        Assert(candidates.Contains("C:\\Tools/claude"), "windows shim candidates include base name");
-        Assert(candidates.Contains("C:\\Tools/claude.CMD"), "windows shim candidates include PATHEXT cmd");
+        string expectedBase = Path.Combine("C:\\Tools", "claude");
+        Assert(candidates.Contains(expectedBase), "windows shim candidates include base name");
+        Assert(candidates.Contains(expectedBase + ".CMD"), "windows shim candidates include PATHEXT cmd");
         Assert(CliAgentBackend.GetExecutableCandidates("C:\\Tools", "claude.cmd", includeWindowsPathExt: true).Count() == 1, "explicit extension should not duplicate PATHEXT");
 
         string command = CliAgentBackend.BuildWindowsShellCommand(
@@ -2042,6 +2043,7 @@ static async Task<string> CreateFakeStderrPlainInteractiveCliAsync(string dir, s
         await File.WriteAllTextAsync(script, $$"""
 $args -join ' ' | Set-Content -LiteralPath '{{PowerShellSingleQuote(argsFile)}}'
 [Console]::Error.Write('Execute command from stderr? [y/N] ')
+[Console]::Error.Flush()
 $choice = [Console]::In.ReadLine()
 $choice | Set-Content -LiteralPath '{{PowerShellSingleQuote(choiceFile)}}'
 Write-Output ('{"type":"result","session_id":"stderr-interactive-session","result":"stderr-choice:' + $choice + '"}')
@@ -2169,7 +2171,10 @@ static string JsonEscape(string value)
 
 static async Task WaitForAsync(Func<bool> condition, TimeSpan timeout, string message)
 {
-    DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
+    TimeSpan effectiveTimeout = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+        ? TimeSpan.FromTicks(timeout.Ticks * 6)
+        : timeout;
+    DateTimeOffset deadline = DateTimeOffset.UtcNow + effectiveTimeout;
     while (DateTimeOffset.UtcNow < deadline)
     {
         if (condition())

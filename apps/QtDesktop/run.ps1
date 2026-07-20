@@ -8,22 +8,35 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $app = Join-Path $scriptDir "app.py"
 
 function Get-PythonCommand {
-  $python = Get-Command python -ErrorAction SilentlyContinue
-  if ($python) {
-    return @{ Path = $python.Source; Args = @() }
+  $candidates = @()
+  if ($env:POCKETAGENTS_PYTHON) {
+    $candidates += @{ Path = $env:POCKETAGENTS_PYTHON; Args = @() }
   }
 
-  $python3 = Get-Command python3 -ErrorAction SilentlyContinue
-  if ($python3) {
-    return @{ Path = $python3.Source; Args = @() }
+  foreach ($name in @("python", "python3")) {
+    $command = Get-Command $name -ErrorAction SilentlyContinue
+    if ($command) {
+      $candidates += @{ Path = $command.Source; Args = @() }
+    }
   }
 
   $py = Get-Command py -ErrorAction SilentlyContinue
   if ($py) {
-    return @{ Path = $py.Source; Args = @("-3") }
+    $candidates += @{ Path = $py.Source; Args = @("-3") }
   }
 
-  throw "Python 3 is required to run Qt Desktop."
+  foreach ($candidate in $candidates) {
+    try {
+      & $candidate.Path @($candidate.Args + @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)")) 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        return $candidate
+      }
+    }
+    catch {
+    }
+  }
+
+  throw "Python 3.9+ is required to run Qt Desktop. Install Python or set POCKETAGENTS_PYTHON to python.exe."
 }
 
 $python = Get-PythonCommand
