@@ -1,11 +1,11 @@
 # PocketAgents
 
-PocketAgents 是一个通过 Telegram 控制本机编程 Agent 的跨平台桌面工具。目前支持 Codex CLI 和 Claude Code CLI，并为每个 Agent 使用独立的 Bot、会话和配置。
+PocketAgents 是一个通过 Telegram 控制本机编程 Agent 的跨平台桌面工具。目前支持 Codex Desktop、Codex CLI 和 Claude Code CLI，并为每个 Agent 使用独立的 Bot、会话和配置。
 
 项目包含两个正式运行入口：
 
 - `src/Service`：跨平台后台服务，负责 Telegram、Agent CLI、审批、会话和文件传输。
-- `apps/QtDesktop`：Windows 与 Ubuntu 共用的 PySide6/Qt 图形界面。
+- `apps/QtDesktop`：Windows、Ubuntu 与 macOS 共用的 PySide6/Qt 图形界面。
 
 `legacy/WindowsForms` 保存旧版 WinForms 实现，仅供参考，不再是当前桌面程序入口。
 
@@ -24,7 +24,7 @@ PocketAgents 是一个通过 Telegram 控制本机编程 Agent 的跨平台桌�
 - .NET SDK 8 或更高版本。
 - Python 3。
 - PySide6：`python -m pip install -r apps/QtDesktop/requirements.txt`。
-- 至少安装一个可用的 Agent CLI：`codex` 或 `claude`。
+- 至少安装一个可用的 Agent：Codex Desktop/app-server、`codex` CLI 或 `claude` CLI。
 
 Windows 发布目录会内置对应架构的 .NET 运行时。当前 Qt 便携目录仍需要目标电脑安装 Python 3 和 PySide6。
 
@@ -101,6 +101,33 @@ dist/PocketAgents-linux-x64.tar.gz
 ./install.sh --run
 ```
 
+## macOS 快速开始
+
+安装 Qt 依赖和 CLI 终端运行时：
+
+```bash
+python3 -m pip install -r apps/QtDesktop/requirements.txt
+brew install tmux
+```
+
+从源码启动，或构建当前 Mac 架构的便携包：
+
+```bash
+./apps/QtDesktop/run.sh
+python3 -m pip install pyinstaller
+./build.sh
+./dist/PocketAgents-osx-arm64/PocketAgents
+```
+
+Intel Mac 的输出目录为 `PocketAgents-osx-x64`。选择 `CodexDesktop` Profile 后，PocketAgents 通过本机 `codex app-server` 访问 Codex Desktop 的项目和线程；使用 `/projects`、`/threads <项目编号>`、`/use <项目编号> <对话编号>` 选择桌面对话。Claude Code 在 macOS 上只使用 CLI Profile。
+
+创建 macOS 应用入口：
+
+```bash
+./install.sh --desktop-shortcut
+open "$HOME/Applications/PocketAgents.app"
+```
+
 ## 首次配置
 
 首次打开图形界面时不会自动启动服务。至少完成一个 Bot 配置后，再使用左下角运行开关启动服务。
@@ -110,7 +137,7 @@ dist/PocketAgents-linux-x64.tar.gz
 1. Telegram Bot Token。
 2. 数字格式的 Telegram 用户 ID。
 3. 已存在的工作目录。
-4. 可执行的 `codex` 或 `claude` 命令。
+4. CLI Profile 需要可执行的 `codex` 或 `claude` 命令；Codex Desktop Profile 使用 `codex app-server`。
 
 推荐为 Codex 和 Claude 使用两个不同的 Telegram Bot。两者可以使用同一个 Telegram 用户 ID，但 Token、会话和轮询状态必须保持独立。
 
@@ -274,7 +301,7 @@ POCKETAGENTS_REAL_CLI_TEST=1 dotnet run --project tests/Core.Tests/Core.Tests.cs
 ## 项目结构
 
 ```text
-apps/QtDesktop/              Windows/Ubuntu 共用 Qt 图形界面
+apps/QtDesktop/              Windows/Ubuntu/macOS 共用 Qt 图形界面
 src/Core/                    Telegram、Agent、会话和文件处理核心
 src/Service/                 跨平台后台服务
 tests/Core.Tests/            Core 集成与回归测试

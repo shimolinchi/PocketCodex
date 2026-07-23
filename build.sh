@@ -115,6 +115,113 @@ if [[ "$(find "$SOURCE_SCREENSHOT_DIR" -maxdepth 1 -name '*.png' | wc -l)" -ne 5
 fi
 rm -rf "$SOURCE_SCREENSHOT_DIR"
 
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  command -v pyinstaller >/dev/null 2>&1 || {
+    echo "PyInstaller is required for the portable macOS package." >&2
+    echo "Install it with: python3 -m pip install pyinstaller" >&2
+    exit 127
+  }
+
+  case "$(uname -m)" in
+    arm64)
+      RUNTIME="osx-arm64"
+      ;;
+    x86_64)
+      RUNTIME="osx-x64"
+      ;;
+    *)
+      echo "Unsupported macOS architecture: $(uname -m)" >&2
+      exit 2
+      ;;
+  esac
+
+  PACKAGE_NAME="PocketAgents-$RUNTIME"
+  PACKAGE_DIR="$DIST_DIR/$PACKAGE_NAME"
+  PACKAGE_SERVICE_DIR="$PACKAGE_DIR/service"
+  PACKAGE_GUI_DIR="$PACKAGE_DIR/gui"
+  PYINSTALLER_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pocketagents-pyinstaller.XXXXXX")"
+  trap 'rm -rf "$PYINSTALLER_ROOT"' EXIT
+
+  rm -rf "$PACKAGE_DIR" "$DIST_SERVICE_DIR" "$DIST_QT_DIR"
+  mkdir -p "$PACKAGE_SERVICE_DIR" "$PACKAGE_GUI_DIR" "$PACKAGE_DIR/assets"
+
+  dotnet publish "$SERVICE_PROJECT" \
+    -c "$CONFIGURATION" \
+    -r "$RUNTIME" \
+    --self-contained true \
+    -p:PublishSingleFile=true \
+    -p:DebugType=None \
+    -o "$PACKAGE_SERVICE_DIR"
+
+  pyinstaller \
+    --noconfirm \
+    --clean \
+    --onedir \
+    --name PocketAgents.GUI \
+    --distpath "$PYINSTALLER_ROOT/dist" \
+    --workpath "$PYINSTALLER_ROOT/work" \
+    --specpath "$PYINSTALLER_ROOT/spec" \
+    --add-data "$APP_ICON:assets" \
+    "$QT_APP"
+  cp -R "$PYINSTALLER_ROOT/dist/PocketAgents.GUI"/. "$PACKAGE_GUI_DIR/"
+  cp "$APP_ICON" "$PACKAGE_DIR/assets/logo.png"
+  cp "$ROOT/README.md" "$PACKAGE_DIR/README.md"
+
+  tee "$PACKAGE_DIR/PocketAgents" >/dev/null <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export PYINSTALLER_RESET_ENVIRONMENT=1
+unset _PYI_APPLICATION_HOME_DIR _PYI_ARCHIVE_FILE _PYI_PARENT_PROCESS_LEVEL _PYI_SPLASH_IPC _MEIPASS2 LD_LIBRARY_PATH LD_LIBRARY_PATH_ORIG || true
+export POCKETAGENTS_SERVICE_PATH="$SCRIPT_DIR/service/PocketAgents.Service"
+export POCKETAGENTS_LAUNCHER_PATH="$SCRIPT_DIR/PocketAgents"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [[ "${1-}" == "--tmux-cli" && "${2-}" == "CodexCli" && "${3-}" == "--" ]]; then
+  exec "$SCRIPT_DIR/gui/PocketAgents.GUI" "$1" "$2" "$3" --no-alt-screen "${@:4}"
+fi
+exec "$SCRIPT_DIR/gui/PocketAgents.GUI" "$@"
+SH
+  chmod +x "$PACKAGE_DIR/PocketAgents" "$PACKAGE_SERVICE_DIR/PocketAgents.Service" "$PACKAGE_GUI_DIR/PocketAgents.GUI"
+
+  rm -f "$DIST_DIR/QtDesktop.sh"
+  ln -s "$PACKAGE_NAME/PocketAgents" "$DIST_DIR/QtDesktop.sh"
+  tar -C "$DIST_DIR" -czf "$DIST_DIR/$PACKAGE_NAME.tar.gz" "$PACKAGE_NAME"
+
+  PACKAGE_SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pocketagents-dist-smoke.XXXXXX")"
+  cp -R "$PACKAGE_DIR" "$PACKAGE_SMOKE_DIR/"
+  COPIED_PACKAGE="$PACKAGE_SMOKE_DIR/$PACKAGE_NAME"
+  PACKAGE_COMMAND="$("$COPIED_PACKAGE/PocketAgents" --print-service-command "$PACKAGE_SMOKE_DIR/home")"
+  EXPECTED_SERVICE="$COPIED_PACKAGE/service/PocketAgents.Service"
+  if [[ "$PACKAGE_COMMAND" != "$EXPECTED_SERVICE --home $PACKAGE_SMOKE_DIR/home" ]]; then
+    echo "Portable macOS launcher resolved an unexpected service command:" >&2
+    echo "  $PACKAGE_COMMAND" >&2
+    exit 1
+  fi
+  QT_QPA_PLATFORM=offscreen "$COPIED_PACKAGE/PocketAgents" --self-test >/dev/null
+  QT_QPA_PLATFORM=offscreen "$COPIED_PACKAGE/PocketAgents" --service-smoke "$PACKAGE_SMOKE_DIR/service-smoke-home" >/dev/null
+  QT_QPA_PLATFORM=offscreen "$COPIED_PACKAGE/PocketAgents" --screenshot-all "$PACKAGE_SMOKE_DIR/pages" >/dev/null
+  if [[ "$(find "$PACKAGE_SMOKE_DIR/pages" -maxdepth 1 -name '*.png' | wc -l)" -ne 5 ]]; then
+    echo "Portable macOS package did not render all expected Qt pages." >&2
+    exit 1
+  fi
+  rm -rf "$PACKAGE_SMOKE_DIR"
+
+  cat <<EOF
+
+Build checks passed.
+Portable macOS directory:
+  ./dist/$PACKAGE_NAME
+One-command GUI launcher:
+  ./dist/$PACKAGE_NAME/PocketAgents
+Portable archive:
+  ./dist/$PACKAGE_NAME.tar.gz
+Install tmux with Homebrew for CLI terminal handoff: brew install tmux
+Codex Desktop uses the bundled Codex app-server when available; Codex CLI and Claude Code CLI remain host prerequisites for CLI profiles.
+EOF
+  exit 0
+fi
+
 
 command -v pyinstaller >/dev/null 2>&1 || {
   echo "PyInstaller is required for the portable Ubuntu package." >&2

@@ -179,25 +179,32 @@ public sealed class TmuxController : ITmuxController
     {
         if (_tmuxPath is null || _launcherPath is null)
             throw new InvalidOperationException("PocketAgents launcher or tmux runtime is unavailable.");
-        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DISPLAY"))
-            && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")))
-            throw new InvalidOperationException("当前没有可用的桌面图形会话，无法打开终端窗口。");
-
-        (string Program, string[] Prefix)? terminal = ResolveTerminalEmulator();
-        if (terminal is null) throw new InvalidOperationException("没有找到可用的桌面终端模拟器。");
-        var startInfo = new ProcessStartInfo
+        if (OperatingSystem.IsMacOS())
         {
-            FileName = terminal.Value.Program,
-            WorkingDirectory = workspace,
-            UseShellExecute = false
-        };
-        foreach (string argument in terminal.Value.Prefix) startInfo.ArgumentList.Add(argument);
-        startInfo.ArgumentList.Add(_launcherPath);
-        startInfo.ArgumentList.Add("--tmux-cli");
-        startInfo.ArgumentList.Add(agent.ToString());
-        startInfo.ArgumentList.Add("--");
-        startInfo.Environment["POCKETAGENTS_TMUX_SESSION_NAME"] = sessionName;
-        Process.Start(startInfo)?.Dispose();
+            StartMacTerminal(sessionName, workspace, agent);
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DISPLAY"))
+                && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")))
+                throw new InvalidOperationException("当前没有可用的桌面图形会话，无法打开终端窗口。");
+
+            (string Program, string[] Prefix)? terminal = ResolveTerminalEmulator();
+            if (terminal is null) throw new InvalidOperationException("没有找到可用的桌面终端模拟器。");
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = terminal.Value.Program,
+                WorkingDirectory = workspace,
+                UseShellExecute = false
+            };
+            foreach (string argument in terminal.Value.Prefix) startInfo.ArgumentList.Add(argument);
+            startInfo.ArgumentList.Add(_launcherPath);
+            startInfo.ArgumentList.Add("--tmux-cli");
+            startInfo.ArgumentList.Add(agent.ToString());
+            startInfo.ArgumentList.Add("--");
+            startInfo.Environment["POCKETAGENTS_TMUX_SESSION_NAME"] = sessionName;
+            Process.Start(startInfo)?.Dispose();
+        }
 
         for (int attempt = 0; attempt < 30; attempt++)
         {
@@ -206,6 +213,37 @@ public sealed class TmuxController : ITmuxController
         }
         throw new InvalidOperationException("桌面终端窗口已启动，但对应的 CLI 会话没有就绪。");
     }
+
+    private void StartMacTerminal(string sessionName, string workspace, AgentKind agent)
+    {
+        const string osascript = "/usr/bin/osascript";
+        if (!File.Exists(osascript))
+        {
+            throw new InvalidOperationException("macOS Terminal 启动器不可用。");
+        }
+
+        string command = $"cd -- {ShellQuote(workspace)}; env POCKETAGENTS_TMUX_SESSION_NAME={ShellQuote(sessionName)} {ShellQuote(_launcherPath!)} --tmux-cli {ShellQuote(agent.ToString())} --";
+        string script = $"tell application \"Terminal\" to do script {AppleScriptQuote(command)}";
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = osascript,
+            WorkingDirectory = workspace,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        startInfo.ArgumentList.Add("-e");
+        startInfo.ArgumentList.Add(script);
+        using Process process = Process.Start(startInfo) ?? throw new InvalidOperationException("无法启动 macOS Terminal。");
+        process.WaitForExit();
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException("macOS Terminal 没有接受启动命令。");
+        }
+    }
+
+    private static string ShellQuote(string value) => $"'{value.Replace("'", "'\\''", StringComparison.Ordinal)}'";
+
+    private static string AppleScriptQuote(string value) => $"\"{value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal)}\"";
 
     public async Task KillSessionAsync(string sessionName, CancellationToken cancellationToken)
     {
@@ -280,7 +318,15 @@ public sealed class TmuxController : ITmuxController
             return File.Exists(value) ? value : null;
         }
 
-        foreach (string directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        var directories = new List<string>((Environment.GetEnvironmentVariable("PATH") ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        if (OperatingSystem.IsMacOS())
+        {
+            directories.Add("/opt/homebrew/bin");
+            directories.Add("/usr/local/bin");
+        }
+
+        foreach (string directory in directories.Distinct(StringComparer.Ordinal))
         {
             string candidate = Path.Combine(directory, value);
             if (File.Exists(candidate))

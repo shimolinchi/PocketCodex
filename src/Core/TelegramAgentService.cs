@@ -686,7 +686,14 @@ public sealed class TelegramAgentService : IDisposable
                     break;
                 case "/cc":
                 case "/ccswitch":
-                    await SendCcSwitchMenuAsync(client, profile, chatId, cancellationToken);
+                    if (profile.Agent == AgentKind.CodexDesktop)
+                    {
+                        await client.SendMessageAsync(chatId, "Codex Desktop 直接使用桌面端/app-server 配置，不经过 cc-switch。", cancellationToken);
+                    }
+                    else
+                    {
+                        await SendCcSwitchMenuAsync(client, profile, chatId, cancellationToken);
+                    }
                     break;
                 case "/memory":
                 case "/memories":
@@ -694,7 +701,14 @@ public sealed class TelegramAgentService : IDisposable
                     break;
                 case "/terminal":
                 case "/terminals":
-                    await SendTerminalMenuAsync(client, profile, chatId, cancellationToken);
+                    if (profile.Agent == AgentKind.CodexDesktop)
+                    {
+                        await client.SendMessageAsync(chatId, "Codex Desktop Profile 直接绑定桌面对话，不使用 CLI tmux 终端。请使用 /projects。", cancellationToken);
+                    }
+                    else
+                    {
+                        await SendTerminalMenuAsync(client, profile, chatId, cancellationToken);
+                    }
                     break;
                 case "/diff":
                     await SendDiffAsync(client, profile, chatId, cancellationToken);
@@ -729,23 +743,75 @@ public sealed class TelegramAgentService : IDisposable
                     }
                     else
                     {
-                        await client.SendMessageAsync(chatId, "已清除当前会话绑定。下一条普通消息会创建新的 CLI 会话。", cancellationToken);
+                        await client.SendMessageAsync(chatId, profile.Agent == AgentKind.CodexDesktop
+                            ? "已清除当前对话绑定。下一条普通消息会创建新的 Codex Desktop 对话。"
+                            : "已清除当前会话绑定。下一条普通消息会创建新的 CLI 会话。", cancellationToken);
                     }
 
                     break;
                 case "/reset":
                     _stateStore.ClearAgentSession(profile.EffectiveId, chatId);
-                    await client.SendMessageAsync(chatId, "已清除当前 chat 的 CLI 会话绑定。", cancellationToken);
+                    await client.SendMessageAsync(chatId, profile.Agent == AgentKind.CodexDesktop
+                        ? "已清除当前 chat 的 Codex Desktop 对话绑定。"
+                        : "已清除当前 chat 的 CLI 会话绑定。", cancellationToken);
                     break;
                 case "/send":
                     await SendExplicitFileAsync(client, profile, chatId, parts, cancellationToken);
                     break;
                 case "/projects":
+                    if (profile.Agent != AgentKind.CodexDesktop)
+                    {
+                        await client.SendMessageAsync(chatId, "项目/对话切换只适用于 Codex Desktop Profile。当前 bot 是 CLI 模式。", cancellationToken);
+                        break;
+                    }
+
+                    await client.SendMessageAsync(
+                        chatId,
+                        await GetCodexDesktopBackend(profile).GetProjectsTextAsync(profile, cancellationToken),
+                        cancellationToken);
+                    break;
                 case "/threads":
+                    if (profile.Agent != AgentKind.CodexDesktop)
+                    {
+                        await client.SendMessageAsync(chatId, "项目/对话切换只适用于 Codex Desktop Profile。当前 bot 是 CLI 模式。", cancellationToken);
+                        break;
+                    }
+
+                    if (parts.Length < 2)
+                    {
+                        await client.SendMessageAsync(chatId, "用法：/threads <项目编号>", cancellationToken);
+                        break;
+                    }
+
+                    await client.SendMessageAsync(
+                        chatId,
+                        await GetCodexDesktopBackend(profile).GetThreadsTextAsync(profile, parts[1], cancellationToken),
+                        cancellationToken);
+                    break;
                 case "/use":
+                    if (profile.Agent != AgentKind.CodexDesktop)
+                    {
+                        await client.SendMessageAsync(chatId, "项目/对话切换只适用于 Codex Desktop Profile。当前 bot 是 CLI 模式。", cancellationToken);
+                        break;
+                    }
+
+                    if (parts.Length < 3)
+                    {
+                        await client.SendMessageAsync(chatId, "用法：/use <项目编号> <对话编号>", cancellationToken);
+                        break;
+                    }
+
+                    CodexDesktopSelection selection = await GetCodexDesktopBackend(profile)
+                        .ResolveSelectionAsync(profile, parts[1], parts[2], cancellationToken);
+                    _stateStore.SetAgentSession(profile.EffectiveId, chatId, selection.ThreadId, selection.ProjectId);
+                    await client.SendMessageAsync(
+                        chatId,
+                        $"已绑定 Codex Desktop 对话：{selection.ProjectName} / {selection.ThreadTitle}\nSession: {selection.ThreadId}",
+                        cancellationToken);
+                    break;
                 case "/ccuse":
                 case "/switchcc":
-                    await client.SendMessageAsync(chatId, "这个命令只适用于 Windows/Codex Desktop 模式；当前 bot 是 CLI 模式。", cancellationToken);
+                    await client.SendMessageAsync(chatId, "这个命令只适用于旧版 Codex Desktop 控制通道；当前 Profile 不支持。", cancellationToken);
                     break;
                 default:
                     await client.SendMessageAsync(chatId, "未知命令。发送 /help 查看可用命令。", cancellationToken);
@@ -851,7 +917,11 @@ public sealed class TelegramAgentService : IDisposable
 
         if (!string.IsNullOrWhiteSpace(result.SessionId))
         {
-            _stateStore.SetAgentSession(profile.EffectiveId, chatId, result.SessionId);
+            _stateStore.SetAgentSession(
+                profile.EffectiveId,
+                chatId,
+                result.SessionId,
+                profile.Agent == AgentKind.CodexDesktop ? binding?.ProjectId ?? profile.EffectiveWorkspace : null);
         }
 
         _stateStore.AddTranscript(profile.EffectiveId, chatId, profile.Agent.ToString(), result.Text);
@@ -861,6 +931,12 @@ public sealed class TelegramAgentService : IDisposable
         {
             await SendReferencedFilesAsync(client, profile, chatId, result, cancellationToken);
         }
+    }
+
+    private CodexDesktopBackend GetCodexDesktopBackend(BotProfileConfig profile)
+    {
+        return _backendFactory.Get(profile) as CodexDesktopBackend
+            ?? throw new InvalidOperationException("Codex Desktop 后端未注册。");
     }
 
     private async Task<string?> SendInteractionAndWaitAsync(
@@ -1202,6 +1278,11 @@ public sealed class TelegramAgentService : IDisposable
         long chatId,
         CancellationToken cancellationToken)
     {
+        if (profile.Agent == AgentKind.CodexDesktop)
+        {
+            throw new InvalidOperationException("Codex Desktop Profile 不使用 CLI tmux 终端，请使用 /projects 选择桌面对话。");
+        }
+
         string workspace = Path.GetFullPath(profile.EffectiveWorkspace);
         EnsureWorkspaceMemoryPolicy(workspace);
         string agentName = profile.Agent == AgentKind.CodexCli ? "codex" : "claude";
@@ -1316,13 +1397,13 @@ public sealed class TelegramAgentService : IDisposable
         CancellationToken cancellationToken)
     {
         string current = string.IsNullOrWhiteSpace(profile.Model) ? "CLI 默认" : profile.Model;
-        if (profile.Agent == AgentKind.CodexCli)
+        if (profile.Agent is AgentKind.CodexCli or AgentKind.CodexDesktop)
         {
             IReadOnlyList<CodexModelCatalogItem> codexModels =
                 await _codexModelCatalogService.LoadModelsAsync(profile, proxy, cancellationToken);
             if (codexModels.Count == 0)
             {
-                await client.SendMessageAsync(chatId, "Codex CLI 没有返回可用模型。", cancellationToken);
+                await client.SendMessageAsync(chatId, "Codex 没有返回可用模型。", cancellationToken);
                 return;
             }
 
@@ -1336,7 +1417,7 @@ public sealed class TelegramAgentService : IDisposable
                 profile,
                 chatId,
                 MenuKind.Model,
-                $"选择 Codex CLI 模型\n当前：{current}",
+                $"选择 {(profile.Agent == AgentKind.CodexDesktop ? "Codex Desktop" : "Codex CLI")} 模型\n当前：{current}",
                 codexChoices,
                 cancellationToken);
             return;
@@ -1710,7 +1791,9 @@ public sealed class TelegramAgentService : IDisposable
         AgentSessionBinding? binding = _stateStore.GetAgentSession(profile.EffectiveId, chatId);
         AgentStatus status = await backend.CheckStatusAsync(profile, binding, cancellationToken);
         string session = string.IsNullOrWhiteSpace(status.SessionId) ? "未绑定" : status.SessionId;
-        string model = string.IsNullOrWhiteSpace(profile.Model) ? "CLI 默认" : profile.Model;
+        string model = profile.Agent == AgentKind.CodexDesktop
+            ? "Codex Desktop app-server"
+            : string.IsNullOrWhiteSpace(profile.Model) ? "CLI 默认" : profile.Model;
         ActiveHandoffBinding? handoff = _stateStore.GetActiveHandoff(profile.EffectiveId, chatId);
         string handoffState = handoff is null ? "未开启" : $"双向同步中 ({handoff.TmuxSession})";
         await client.SendMessageAsync(
@@ -1789,6 +1872,13 @@ Claude Code 官方常用命令（终端内）：
 /memory 管理项目记忆
 /context 查看上下文占用
 /review 审查 Pull Request
+"""
+            : profile.Agent == AgentKind.CodexDesktop
+            ? """
+Codex Desktop：
+/projects 查看本机项目
+/threads <项目编号> 查看项目对话
+/use <项目编号> <对话编号> 绑定桌面对话
 """
             : """
 Codex 官方常用命令（终端内）：

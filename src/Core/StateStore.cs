@@ -103,11 +103,11 @@ public sealed class StateStore
         }
     }
 
-    public void SetAgentSession(string profileId, long chatId, string sessionId)
+    public void SetAgentSession(string profileId, long chatId, string sessionId, string? projectId = null)
     {
         lock (_sync)
         {
-            _state.AgentSessions[BuildScopedKey(profileId, chatId)] = new AgentSessionBinding(sessionId, DateTimeOffset.UtcNow);
+            _state.AgentSessions[BuildScopedKey(profileId, chatId)] = new AgentSessionBinding(sessionId, DateTimeOffset.UtcNow, projectId);
             Save();
         }
     }
@@ -241,7 +241,7 @@ public sealed class AppState
     public Dictionary<string, ActiveHandoffBinding> ActiveHandoffs { get; set; } = [];
 }
 
-public sealed record AgentSessionBinding(string SessionId, DateTimeOffset UpdatedAt);
+public sealed record AgentSessionBinding(string SessionId, DateTimeOffset UpdatedAt, string? ProjectId = null);
 
 public sealed record TranscriptEntry(string ProfileId, long ChatId, string Role, string Text, DateTimeOffset Timestamp);
 

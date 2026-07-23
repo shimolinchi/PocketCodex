@@ -76,6 +76,6 @@ Options:
   --init-config      Create or migrate data/config.json, then exit.
   -h, --help         Show this help.
 
-Configure data/config.json with two botProfiles to control Codex CLI and Claude Code CLI from separate Telegram bots.
+Configure data/config.json with separate botProfiles for Codex Desktop, Codex CLI, or Claude Code CLI.
 """);
 }

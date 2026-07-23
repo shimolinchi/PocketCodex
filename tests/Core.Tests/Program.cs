@@ -15,6 +15,7 @@ var tests = new List<(string Name, Func<Task> Run)>
     ("ConfigStore preserves desktop font settings", TestAppearanceConfigRoundTripAsync),
     ("ConfigStore writes clean default Codex and Claude profiles", TestDefaultConfigSerializationAsync),
     ("StateStore scopes sessions and offsets by profile", TestStateScopingAsync),
+    ("Codex Desktop backend preserves project/thread bindings", TestCodexDesktopBindingAsync),
     ("StateStore clears bot-scoped state when a profile token changes", TestTelegramBotIdentityChangeAsync),
     ("Workspace memory policy preserves files and installs once", TestWorkspaceMemoryPolicyAsync),
     ("FileSendPolicy blocks workspace escape", TestFilePolicyAsync),
@@ -51,6 +52,11 @@ var tests = new List<(string Name, Func<Task> Run)>
 if (Environment.GetEnvironmentVariable("POCKETAGENTS_REAL_CLI_TEST") == "1")
 {
     tests.Add(("TelegramAgentService routes real Codex and Claude CLIs", TestTelegramServiceRoutesRealClisAsync));
+}
+
+if (Environment.GetEnvironmentVariable("POCKETAGENTS_REAL_CODEX_DESKTOP_TEST") == "1")
+{
+    tests.Add(("Codex Desktop backend lists real app-server threads", TestRealCodexDesktopCatalogAsync));
 }
 
 foreach ((string name, Func<Task> run) in tests)
@@ -184,6 +190,41 @@ static Task TestStateScopingAsync()
     store.SetLastChatId("codex", 200);
     Assert(store.GetLastChatId("codex") == 200, "explicit recent chat should override session fallback");
     return Task.CompletedTask;
+}
+
+static Task TestCodexDesktopBindingAsync()
+{
+    string dir = CreateTempDir();
+    var store = new StateStore(Path.Combine(dir, "state.json"));
+    store.SetAgentSession("codex-desktop", 300, "desktop-thread", "/tmp/desktop-project");
+    AgentSessionBinding? binding = store.GetAgentSession("codex-desktop", 300);
+    Assert(binding?.SessionId == "desktop-thread", "desktop thread id should persist");
+    Assert(binding?.ProjectId == "/tmp/desktop-project", "desktop project id should persist");
+
+    var profile = new BotProfileConfig { Agent = AgentKind.CodexDesktop };
+    IAgentBackend backend = new AgentBackendFactory().Get(profile);
+    Assert(backend is CodexDesktopBackend, "factory should register Codex Desktop backend");
+    Assert(profile.EffectiveCliPath == "codex", "Codex Desktop should default to the Codex app-server executable");
+    return Task.CompletedTask;
+}
+
+static async Task TestRealCodexDesktopCatalogAsync()
+{
+    var profile = new BotProfileConfig
+    {
+        Id = "codex-desktop-real",
+        DisplayName = "Codex Desktop",
+        Agent = AgentKind.CodexDesktop,
+        Workspace = Environment.CurrentDirectory,
+        CliPath = "codex"
+    };
+    var backend = new CodexDesktopBackend();
+    AgentStatus status = await backend.CheckStatusAsync(profile, null, CancellationToken.None);
+    Assert(status.IsReady, status.Message);
+    IReadOnlyList<AgentSessionInfo> sessions = await backend.ListSessionsAsync(profile, CancellationToken.None);
+    Assert(sessions.Count > 0, "real Codex app-server should return at least one thread for the current workspace");
+    string projects = await backend.GetProjectsTextAsync(profile, CancellationToken.None);
+    Assert(projects.Contains(Path.GetFileName(Environment.CurrentDirectory), StringComparison.Ordinal), "real desktop catalog should include the current project");
 }
 
 static Task TestTelegramBotIdentityChangeAsync()

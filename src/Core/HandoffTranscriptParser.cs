@@ -15,7 +15,7 @@ public static class HandoffTranscriptParser
         {
             using JsonDocument document = JsonDocument.Parse(line);
             JsonElement root = document.RootElement;
-            return agent == AgentKind.CodexCli ? ParseCodex(root) : ParseClaude(root);
+            return agent is AgentKind.CodexCli or AgentKind.CodexDesktop ? ParseCodex(root) : ParseClaude(root);
         }
         catch (JsonException)
         {

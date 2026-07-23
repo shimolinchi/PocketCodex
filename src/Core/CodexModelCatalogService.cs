@@ -22,9 +22,11 @@ public sealed class CodexModelCatalogService : ICodexModelCatalogService
         using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
 
+        string executable = CodexAppServerClient.ResolveCodexExecutable(profile.EffectiveCliPath)
+            ?? throw new InvalidOperationException($"无法找到 Codex CLI/app-server：{profile.EffectiveCliPath}");
         var startInfo = new ProcessStartInfo
         {
-            FileName = profile.EffectiveCliPath,
+            FileName = executable,
             WorkingDirectory = profile.EffectiveWorkspace,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,

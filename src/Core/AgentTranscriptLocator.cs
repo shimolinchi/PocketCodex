@@ -11,7 +11,7 @@ public static class AgentTranscriptLocator
     {
         string root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            agent == AgentKind.CodexCli ? ".codex/sessions" : ".claude/projects");
+            agent is AgentKind.CodexCli or AgentKind.CodexDesktop ? ".codex/sessions" : ".claude/projects");
         if (!Directory.Exists(root)) return null;
         string target = Path.GetFullPath(workspace);
         foreach (string path in Directory.EnumerateFiles(root, "*.jsonl", SearchOption.AllDirectories)

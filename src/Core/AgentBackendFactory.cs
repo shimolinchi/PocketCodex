@@ -9,7 +9,8 @@ public sealed class AgentBackendFactory
         _backends = new Dictionary<AgentKind, IAgentBackend>
         {
             [AgentKind.CodexCli] = new CodexCliBackend(),
-            [AgentKind.ClaudeCli] = new ClaudeCliBackend()
+            [AgentKind.ClaudeCli] = new ClaudeCliBackend(),
+            [AgentKind.CodexDesktop] = new CodexDesktopBackend()
         };
     }
 

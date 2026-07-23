@@ -516,14 +516,8 @@ public abstract class CliAgentBackend : IAgentBackend
 
     private static string? ResolveExecutable(string fileName)
     {
-        string? path = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return null;
-        }
-
         bool includeWindowsPathExt = OperatingSystem.IsWindows();
-        foreach (string directory in path.Split(Path.PathSeparator))
+        foreach (string directory in ExecutableSearchDirectories())
         {
             foreach (string candidate in GetExecutableCandidates(directory, fileName, includeWindowsPathExt))
             {
@@ -535,6 +529,23 @@ public abstract class CliAgentBackend : IAgentBackend
         }
 
         return null;
+    }
+
+    private static IEnumerable<string> ExecutableSearchDirectories()
+    {
+        foreach (string directory in (Environment.GetEnvironmentVariable("PATH") ?? "")
+                     .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            yield return directory;
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            yield return "/opt/homebrew/bin";
+            yield return "/usr/local/bin";
+            yield return "/Applications/ChatGPT.app/Contents/Resources";
+            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Applications", "ChatGPT.app", "Contents", "Resources");
+        }
     }
 
     internal static IEnumerable<string> GetExecutableCandidates(string directory, string fileName, bool includeWindowsPathExt)

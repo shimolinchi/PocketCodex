@@ -47,6 +47,11 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PocketAgents"
 
+if platform.system() == "Darwin":
+    mac_path = ["/opt/homebrew/bin", "/usr/local/bin"]
+    current_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join([*mac_path, current_path])
+
 
 class ToggleSwitch(QAbstractButton):
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -200,6 +205,8 @@ def tmux_runtime_path() -> Path | None:
         Path(configured).expanduser() if configured else None,
         runtime_root().parent / "tools" / "tmux" / "bin" / "tmux",
         find_app_root() / "dist" / "PocketAgents-linux-x64" / "tools" / "tmux" / "bin" / "tmux",
+        Path("/opt/homebrew/bin/tmux"),
+        Path("/usr/local/bin/tmux"),
     ]
     for candidate in candidates:
         if candidate is not None and candidate.is_file():
@@ -272,6 +279,9 @@ def run_tmux_cli() -> int:
         return 2
 
     arguments = sys.argv[marker + 2:]
+    if agent not in ("CodexCli", "ClaudeCli"):
+        print("Codex Desktop 不使用 tmux CLI 包装器。", file=sys.stderr)
+        return 2
     if arguments[:1] == ["--"]:
         arguments = arguments[1:]
     command_name = "codex" if agent == "CodexCli" else "claude"
@@ -535,7 +545,10 @@ claude() {{ {quoted_launcher} --tmux-cli ClaudeCli -- "$@"; }}
         marker_start = "# >>> PocketAgents tmux integration >>>"
         marker_end = "# <<< PocketAgents tmux integration <<<"
         block = f"{marker_start}\n{source_line}\n{marker_end}\n"
-        for rc_path in [Path.home() / ".bashrc", Path.home() / ".zshrc"]:
+        rc_paths = [Path.home() / ".bashrc", Path.home() / ".zshrc"]
+        if current_platform() == "Darwin":
+            rc_paths.extend([Path.home() / ".bash_profile", Path.home() / ".zprofile"])
+        for rc_path in rc_paths:
             if rc_path.name == ".zshrc" and not rc_path.exists() and shutil.which("zsh") is None:
                 continue
             try:
@@ -787,6 +800,8 @@ def run_self_test() -> int:
         check(profiles[0].get("agent") == "CodexCli", "first default profile should be CodexCli")
         check(profiles[1].get("agent") == "ClaudeCli", "second default profile should be ClaudeCli")
         check(profile_template("CodexCli").get("cliPath") == "codex", "Codex template should use codex CLI")
+        check(profile_template("CodexDesktop").get("agent") == "CodexDesktop", "Codex Desktop template should use app-server backend")
+        check(profile_template("CodexDesktop").get("cliPath") == "codex", "Codex Desktop template should resolve the Codex app-server executable")
         check(profile_template("ClaudeCli").get("cliPath") == "claude", "Claude template should use claude CLI")
         check(interactive_cli_arguments("CodexCli", ["resume"]) == ["--no-alt-screen", "resume"], "Codex tmux CLI should preserve terminal scrollback")
         check(interactive_cli_arguments("CodexCli", ["--no-alt-screen"]).count("--no-alt-screen") == 1, "Codex inline flag should not be duplicated")
@@ -806,6 +821,17 @@ def run_self_test() -> int:
             "cliPath": sys.executable,
         })
         check(not config_errors(config), "complete enabled profile should be runnable")
+        desktop_config = default_config()
+        desktop_profile = profile_template("CodexDesktop")
+        desktop_profile.update({
+            "enabled": True,
+            "botToken": "token",
+            "allowedUserId": "42",
+            "workspace": str(Path.cwd()),
+            "cliPath": "",
+        })
+        desktop_config["botProfiles"] = [desktop_profile]
+        check(not config_errors(desktop_config), "Codex Desktop profile should not require a CLI PATH entry")
 
         home = Path("/tmp/pocket agents home")
         with tempfile.TemporaryDirectory(prefix="pocketagents-qt-selftest-") as root:
@@ -971,7 +997,15 @@ def default_config() -> dict[str, Any]:
 def profile_template(agent: str) -> dict[str, Any]:
     defaults = default_config()["botProfiles"]
     template_index = 1 if agent == "ClaudeCli" else 0
-    return deepcopy(defaults[template_index])
+    template = deepcopy(defaults[template_index])
+    if agent == "CodexDesktop":
+        template.update({
+            "id": "codex-desktop",
+            "displayName": "Codex Desktop",
+            "agent": "CodexDesktop",
+            "cliPath": "codex",
+        })
+    return template
 
 
 def clean_config_for_save(config: dict[str, Any]) -> dict[str, Any]:
@@ -1025,12 +1059,13 @@ def config_errors(config: dict[str, Any]) -> list[str]:
         if not workspace_text or not workspace.is_dir():
             errors.append(f"{label}：工作目录不存在")
 
-        cli = str(profile.get("cliPath") or "").strip()
-        cli_path = Path(cli).expanduser()
-        cli_available = bool(cli) and (cli_path.is_file() if cli_path.is_absolute() else shutil.which(cli) is not None)
-        if not cli_available:
-            display_cli = cli or "未设置"
-            errors.append(f"{label}：找不到 CLI：{display_cli}")
+        if profile.get("agent") != "CodexDesktop":
+            cli = str(profile.get("cliPath") or "").strip()
+            cli_path = Path(cli).expanduser()
+            cli_available = bool(cli) and (cli_path.is_file() if cli_path.is_absolute() else shutil.which(cli) is not None)
+            if not cli_available:
+                display_cli = cli or "未设置"
+                errors.append(f"{label}：找不到 CLI：{display_cli}")
 
     return errors
 
@@ -1250,7 +1285,7 @@ class MainWindow(QMainWindow):
         title.setObjectName("CardTitleLarge")
         self.status_label = QLabel("未在运行")
         self.status_label.setObjectName("ValueText")
-        route = QLabel("Telegram -> PocketAgents -> Codex CLI / Claude Code")
+        route = QLabel("Telegram -> PocketAgents -> Codex Desktop / Codex CLI / Claude Code")
         route.setObjectName("HintText")
         hero_layout.addWidget(title, 0, 0)
         hero_layout.addWidget(self.status_label, 1, 0)
@@ -1277,16 +1312,19 @@ class MainWindow(QMainWindow):
         self.profile_combo = NoWheelComboBox()
         self.profile_combo.currentIndexChanged.connect(self.on_profile_changed)
         selector_layout.addWidget(self.profile_combo, 0, 1)
-        add_codex = QPushButton("添加 Codex")
+        add_codex = QPushButton("添加 Codex CLI")
         add_codex.clicked.connect(lambda: self.add_profile("CodexCli"))
         selector_layout.addWidget(add_codex, 0, 2)
+        add_codex_desktop = QPushButton("添加 Codex Desktop")
+        add_codex_desktop.clicked.connect(lambda: self.add_profile("CodexDesktop"))
+        selector_layout.addWidget(add_codex_desktop, 0, 3)
         add_claude = QPushButton("添加 Claude")
         add_claude.clicked.connect(lambda: self.add_profile("ClaudeCli"))
-        selector_layout.addWidget(add_claude, 0, 3)
+        selector_layout.addWidget(add_claude, 0, 4)
         self.delete_profile_button = QPushButton("删除")
         self.delete_profile_button.setObjectName("DeleteButton")
         self.delete_profile_button.clicked.connect(self.delete_current_profile)
-        selector_layout.addWidget(self.delete_profile_button, 0, 4)
+        selector_layout.addWidget(self.delete_profile_button, 0, 5)
         layout.addWidget(selector)
 
         self.profile_enabled_check = ToggleSwitch()
@@ -1311,9 +1349,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._field_card("显示名称", "Telegram 状态和日志里显示的名称", self.display_name_edit))
 
         self.agent_combo = NoWheelComboBox()
-        self.agent_combo.addItems(["CodexCli", "ClaudeCli"])
+        self.agent_combo.addItems(["CodexDesktop", "CodexCli", "ClaudeCli"])
         self.agent_combo.currentTextChanged.connect(self.on_agent_changed)
-        layout.addWidget(self._combo_card("Agent", "当前 Telegram bot 控制的 CLI 后端", self.agent_combo))
+        layout.addWidget(self._combo_card("Agent", "当前 Telegram bot 控制的 Codex Desktop 或 CLI 后端", self.agent_combo))
 
         save_telegram_button = QPushButton("保存 Telegram 配置")
         save_telegram_button.clicked.connect(self.save_and_apply)
@@ -1336,7 +1374,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._field_card("工作目录", "CLI 运行目录和 Telegram 文件根目录", self.workspace_edit, browse_workspace))
 
         self.cli_path_edit = QLineEdit()
-        layout.addWidget(self._field_card("CLI 路径", "codex、claude 或可执行文件路径", self.cli_path_edit))
+        layout.addWidget(self._field_card("CLI 路径", "Codex Desktop/app-server、codex、claude 或可执行文件路径", self.cli_path_edit))
 
         self.home_edit = QLineEdit(str(self.store.home))
         browse_home = QToolButton()
@@ -1663,7 +1701,8 @@ class MainWindow(QMainWindow):
         self.token_edit.setText(str(profile.get("botToken", "")))
         self.allowed_user_edit.setText(str(profile.get("allowedUserId", "")))
         self.workspace_edit.setText(str(profile.get("workspace", str(REPO_ROOT))))
-        self.cli_path_edit.setText(str(profile.get("cliPath", "codex")))
+        default_cli = "claude" if profile.get("agent") == "ClaudeCli" else "codex"
+        self.cli_path_edit.setText(str(profile.get("cliPath", default_cli)))
         self._loading_profile = False
 
     def save_profile_from_ui(self) -> None:
@@ -1840,7 +1879,10 @@ class MainWindow(QMainWindow):
         profile = self.current_profile() or {}
         provider = profile.get("displayName") or profile.get("id") or profile.get("agent") or "未选择"
         cli = str(profile.get("cliPath", ""))
-        cli_state = "可用" if cli and (Path(cli).exists() if Path(cli).is_absolute() else shutil.which(cli)) else "未检测"
+        if profile.get("agent") == "CodexDesktop":
+            cli_state = "app-server"
+        else:
+            cli_state = "可用" if cli and (Path(cli).exists() if Path(cli).is_absolute() else shutil.which(cli)) else "未检测"
         self.provider_label.setText(f"{provider} / {cli_state}")
         proxy = first_proxy(self.config)
         self.proxy_label.setText(proxy if proxy else "未设置")
@@ -2021,11 +2063,19 @@ class MainWindow(QMainWindow):
             self.startup_toggle.blockSignals(False)
 
     def startup_command(self) -> str:
-        python = Path(sys.executable)
-        return f'"{python}" "{Path(__file__).resolve()}"'
+        return format_command(self.startup_arguments()[0], self.startup_arguments()[1:])
+
+    def startup_arguments(self) -> list[str]:
+        if getattr(sys, "frozen", False):
+            return [str(Path(sys.executable).resolve())]
+        return [str(Path(sys.executable).resolve()), str(Path(__file__).resolve())]
+
+    @staticmethod
+    def mac_launch_agent_path() -> Path:
+        return Path.home() / "Library" / "LaunchAgents" / "com.pocketagents.qt.plist"
 
     def is_startup_enabled(self) -> bool:
-        if platform.system() == "Windows":
+        if current_platform() == "Windows":
             try:
                 import winreg
 
@@ -2034,11 +2084,13 @@ class MainWindow(QMainWindow):
                 return "QtDesktop" in value or str(Path(__file__).resolve()) in value
             except Exception:
                 return False
+        if current_platform() == "Darwin":
+            return self.mac_launch_agent_path().exists()
         autostart = Path.home() / ".config" / "autostart" / "pocketagents-qt.desktop"
         return autostart.exists()
 
     def set_startup_enabled(self, enabled: bool) -> None:
-        if platform.system() == "Windows":
+        if current_platform() == "Windows":
             import winreg
 
             with winreg.OpenKey(
@@ -2054,6 +2106,26 @@ class MainWindow(QMainWindow):
                         winreg.DeleteValue(key, "PocketAgents")
                     except FileNotFoundError:
                         pass
+            return
+
+        if current_platform() == "Darwin":
+            launch_agent = self.mac_launch_agent_path()
+            if enabled:
+                import plistlib
+
+                payload = {
+                    "Label": "com.pocketagents.qt",
+                    "ProgramArguments": self.startup_arguments(),
+                    "RunAtLoad": True,
+                    "KeepAlive": False,
+                    "ProcessType": "Interactive",
+                }
+                write_atomic_text(
+                    launch_agent,
+                    plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True).decode("utf-8"),
+                )
+            else:
+                launch_agent.unlink(missing_ok=True)
             return
 
         autostart = Path.home() / ".config" / "autostart" / "pocketagents-qt.desktop"

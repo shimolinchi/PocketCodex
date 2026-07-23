@@ -71,7 +71,8 @@ public sealed class AppConfig
 public enum AgentKind
 {
     CodexCli,
-    ClaudeCli
+    ClaudeCli,
+    CodexDesktop
 }
 
 public sealed class BotProfileConfig
